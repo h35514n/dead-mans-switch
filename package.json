@@ -5,8 +5,8 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "check": "node scripts/build-release-config.mjs --example && tsc --noEmit",
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "dev": "wrangler dev --config wrangler.jsonc",
+    "deploy": "wrangler deploy --config wrangler.jsonc"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",

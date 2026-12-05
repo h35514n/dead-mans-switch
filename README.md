@@ -106,7 +106,7 @@ across deployments. For an existing Worker, its secrets remain in place.
 Validate the real YAML and bundle the Worker. Then deploy the unarmed Worker:
 
 ```sh
-npx wrangler deploy --dry-run
+npx wrangler deploy --dry-run --config wrangler.jsonc
 npm run deploy
 ```
 
