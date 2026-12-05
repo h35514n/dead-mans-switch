@@ -7,6 +7,12 @@ interface StateRow extends SwitchState {
   release_payload: string | null;
   release_recipients_json: string | null;
   policy_json: string | null;
+  location_lat: number | null;
+  location_lon: number | null;
+  location_accuracy: number | null;
+  location_fix_at_ms: number | null;
+  location_received_at_ms: number | null;
+  location_revoked_at: number | null;
 }
 interface Job {
   id: number;
@@ -23,6 +29,17 @@ interface Job {
 const hour = 3600;
 const day = 24 * hour;
 const legacyReleaseSubject = 'Important instructions';
+const locationLifetime = 7 * day;
+const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, '0')).join('');
+async function locationSignature(secret: string, cycle: string): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`whereabouts:${cycle}`)));
+}
+async function locationUrl(env: Env, config: ReleaseConfig, cycle: string): Promise<string> {
+  if (!config.locationBaseUrl || !env.LOCATION_SHARE_SECRET) throw new Error('Location sharing is not configured');
+  return `${config.locationBaseUrl}/whereabouts/${cycle}/${await locationSignature(env.LOCATION_SHARE_SECRET, cycle)}`;
+}
 function displayParts(seconds: number, config: ReleaseConfig): Record<string, string> {
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone: config.displayTimeZone, weekday: 'short', month: 'numeric', day: 'numeric',
@@ -118,7 +135,7 @@ async function arm(env: Env, now: number, config: ReleaseConfig): Promise<string
   const result = await env.DB.prepare(`UPDATE switch_state SET status = 'armed', cycle_id = ?,
     last_checkin_at = ?, prompt_sent_at = NULL, reminder_sent_at = NULL,
     reminder_email_sent_at = NULL, release_started_at = NULL,
-    release_payload = NULL, release_recipients_json = NULL, policy_json = ?
+    release_payload = NULL, release_recipients_json = NULL, policy_json = ?, location_revoked_at = NULL
     WHERE id = 1 AND status IN ('unarmed', 'released')`)
     .bind(crypto.randomUUID(), now, JSON.stringify(config.schedule)).run();
   return result.meta.changes === 1
@@ -127,7 +144,10 @@ async function arm(env: Env, now: number, config: ReleaseConfig): Promise<string
 }
 
 async function release(env: Env, row: StateRow, now: number, config: ReleaseConfig): Promise<void> {
-  const deliveries = releaseDeliveries(config);
+  const needsLocation = config.recipients.some(entry => entry.locationLink);
+  if (needsLocation && !row.cycle_id) throw new Error('Release cycle is missing');
+  const link = needsLocation ? await locationUrl(env, config, row.cycle_id!) : undefined;
+  const deliveries = releaseDeliveries(config, link);
   await env.DB.prepare(`UPDATE switch_state SET status = 'released', release_started_at = ?,
     release_payload = ?, release_recipients_json = ?
     WHERE id = 1 AND status = 'armed' AND cycle_id = ? AND last_checkin_at = ?`)
@@ -291,6 +311,80 @@ async function sha256Hex(value: string): Promise<string> {
   return [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, '0')).join('');
 }
 
+interface LocationFix { lat: number; lon: number; accuracy: number | null; fixAt: number }
+function parseLocation(value: unknown, now: number): LocationFix | null {
+  if (!value || typeof value !== 'object') return null;
+  const feature = value as { type?: unknown; geometry?: { type?: unknown; coordinates?: unknown };
+    properties?: { timestamp?: unknown; horizontal_accuracy?: unknown } };
+  const coordinates = feature.geometry?.coordinates;
+  if (feature.type !== 'Feature' || feature.geometry?.type !== 'Point' ||
+    !Array.isArray(coordinates) || coordinates.length < 2) return null;
+  const [lon, lat] = coordinates;
+  const timestamp = feature.properties?.timestamp;
+  const fixAt = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
+  if (typeof lat !== 'number' || typeof lon !== 'number' || !Number.isFinite(lat) ||
+    !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 ||
+    !Number.isFinite(fixAt) || fixAt <= 0 || fixAt > now + 300000) return null;
+  const rawAccuracy = feature.properties?.horizontal_accuracy;
+  const accuracy = typeof rawAccuracy === 'number' && Number.isFinite(rawAccuracy) && rawAccuracy >= 0
+    ? rawAccuracy : null;
+  return { lat, lon, accuracy, fixAt };
+}
+
+async function ingestLocation(request: Request, env: Env): Promise<Response> {
+  if (!env.LOCATION_INGEST_TOKEN ||
+    request.headers.get('Authorization') !== `Bearer ${env.LOCATION_INGEST_TOKEN}`) {
+    return json({ error: 'Unauthorized' }, 401);
+  }
+  if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) {
+    return json({ error: 'Expected JSON' }, 415);
+  }
+  const body = await request.text();
+  if (body.length > 1000000) return json({ error: 'Payload too large' }, 413);
+  let parsed: unknown;
+  try { parsed = JSON.parse(body); }
+  catch { return json({ error: 'Invalid JSON' }, 400); }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { locations?: unknown }).locations)) {
+    return json({ error: 'Invalid locations' }, 400);
+  }
+  const payload = parsed as { locations: unknown[]; current?: unknown };
+  if (payload.locations.length > 2000) return json({ error: 'Too many locations' }, 413);
+  const now = Date.now();
+  const candidates = [...payload.locations, ...(payload.current === undefined ? [] : [payload.current])];
+  const fixes = candidates.map(value => parseLocation(value, now)).filter((fix): fix is LocationFix => fix !== null);
+  if (candidates.length && fixes.length === 0) return json({ error: 'No valid location' }, 400);
+  const latest = fixes.reduce<LocationFix | null>((best, fix) => !best || fix.fixAt > best.fixAt ? fix : best, null);
+  if (latest) {
+    await env.DB.prepare(`UPDATE switch_state SET location_lat = ?, location_lon = ?,
+      location_accuracy = ?, location_fix_at_ms = ?, location_received_at_ms = ?
+      WHERE id = 1 AND (location_fix_at_ms IS NULL OR location_fix_at_ms < ?)`)
+      .bind(latest.lat, latest.lon, latest.accuracy, latest.fixAt, now, latest.fixAt).run();
+  }
+  return json({ result: 'ok' });
+}
+
+async function whereabouts(request: Request, env: Env): Promise<Response> {
+  const match = /^\/whereabouts\/([0-9a-f-]{36})\/([0-9a-f]{64})$/i.exec(new URL(request.url).pathname);
+  if (!match || !env.LOCATION_SHARE_SECRET) return json({ error: 'Not found' }, 404);
+  const row = await state(env);
+  const now = epoch();
+  if (row.status !== 'released' || row.cycle_id !== match[1] || !row.release_started_at ||
+    row.location_revoked_at !== null || now >= row.release_started_at + locationLifetime) {
+    return json({ error: 'Not found' }, 404);
+  }
+  const expected = await locationSignature(env.LOCATION_SHARE_SECRET, match[1]);
+  if (expected !== match[2].toLowerCase()) return json({ error: 'Not found' }, 404);
+  if (row.location_lat === null || row.location_lon === null || row.location_fix_at_ms === null) {
+    return html('<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="60"><title>Last known whereabouts</title><h1>Last known whereabouts</h1><p>No location has been received yet. Refresh this page later.</p></html>');
+  }
+  const age = Math.max(0, Math.floor((Date.now() - row.location_fix_at_ms) / 60000));
+  const ageText = age < 60 ? `${age} minutes` : `${Math.floor(age / 60)} hours`;
+  const lat = row.location_lat;
+  const lon = row.location_lon;
+  const map = `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`;
+  return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>Last known whereabouts</title><style>body{font:1.1rem system-ui;max-width:36rem;margin:3rem auto;padding:1rem}p{line-height:1.5}</style><h1>Last known whereabouts</h1><p>Last fix: ${new Date(row.location_fix_at_ms).toISOString()} (${ageText} ago).</p><p>Coordinates: ${lat}, ${lon}</p><p>Accuracy: ${row.location_accuracy === null ? 'unknown' : `within ${row.location_accuracy} meters`}</p><p>Received: ${row.location_received_at_ms === null ? 'unknown' : new Date(row.location_received_at_ms).toISOString()}</p><p><a href="${map}" rel="noreferrer noopener">Open in OpenStreetMap</a></p><p>This is the phone's last reported location. It may be out of date.</p></html>`);
+}
+
 async function verifyResend(request: Request, body: string, secret: string): Promise<boolean> {
   const id = request.headers.get('svix-id');
   const timestamp = request.headers.get('svix-timestamp');
@@ -334,7 +428,7 @@ async function telegramWebhook(request: Request, env: Env, config: ReleaseConfig
   }
   const parts = update.message?.text?.trim().split(/\s+/) ?? [];
   const command = update.callback_query?.data === 'checkin' ? '/checkin' : parts[0];
-  let reply = 'Commands:\n/checkin\n/status\n/arm\n/testrelease\n/retry ID [new-email]';
+  let reply = 'Commands:\n/checkin\n/status\n/arm\n/testrelease\n/revokelocation\n/retry ID [new-email]';
   if (command === '/checkin') {
     const accepted = await checkin(env, epoch(), config);
     reply = accepted
@@ -346,6 +440,9 @@ async function telegramWebhook(request: Request, env: Env, config: ReleaseConfig
       .first<{ count: number }>();
     const lines = [`Status: ${current.status[0].toUpperCase()}${current.status.slice(1)}`];
     lines.push(`Delivery jobs needing attention: ${problems?.count ?? 0}`);
+    if (current.location_fix_at_ms !== null) {
+      lines.push(`Last location fix: ${new Date(current.location_fix_at_ms).toISOString()}`);
+    }
     if (current.status === 'armed' && current.last_checkin_at !== null) {
       lines.push(`Last check-in: ${formatDisplayTime(current.last_checkin_at, config)}`);
       lines.push(`Next check-in: ${formatDisplayTime(nextCheckinAt(current.last_checkin_at, timingFor(current)), config)}`);
@@ -355,9 +452,15 @@ async function telegramWebhook(request: Request, env: Env, config: ReleaseConfig
     reply = await arm(env, epoch(), config);
   } else if (command === '/retry') {
     reply = await repairJob(env, Number(parts[1]), parts[2], epoch());
+  } else if (command === '/revokelocation') {
+    const revoked = await env.DB.prepare(`UPDATE switch_state SET location_revoked_at = ?
+      WHERE id = 1 AND status = 'released' AND location_revoked_at IS NULL`)
+      .bind(epoch()).run();
+    reply = revoked.meta.changes === 1 ? 'Location link revoked.' : 'No active location link to revoke.';
   } else if (command === '/testrelease') {
     validateConfiguration(env, config);
-    for (const [index, delivery] of releaseDeliveries(config).entries()) {
+    const preview = config.locationBaseUrl ? `${config.locationBaseUrl}/whereabouts/preview` : undefined;
+    for (const [index, delivery] of releaseDeliveries(config, preview).entries()) {
       await email(env, delivery.sender, formatMailbox(delivery.toName, delivery.recipient),
         config.copy.testSubject,
         `${config.copy.testNotice}\n\n${delivery.payload}\n\n${config.copy.testConfirmation}`,
@@ -394,6 +497,11 @@ export function createWorker(config: ReleaseConfig) {
     async fetch(request: Request, env: Env): Promise<Response> {
       const path = new URL(request.url).pathname;
       try {
+        if (path === '/location/ingest' && request.method === 'POST') return ingestLocation(request, env);
+        if (path === '/whereabouts/preview' && request.method === 'GET') {
+          return html('<!doctype html><html lang="en"><meta charset="utf-8"><title>Location link test</title><h1>Location link test</h1><p>This is a test. No release occurred and no location is shown.</p></html>');
+        }
+        if (path.startsWith('/whereabouts/') && request.method === 'GET') return whereabouts(request, env);
         if (path === '/telegram/webhook' && request.method === 'POST') return telegramWebhook(request, env, config);
         if (path === '/resend/webhook' && request.method === 'POST') return resendWebhook(request, env, config);
         if (path === '/check-in' && request.method === 'GET') return page('Enter your recovery token to confirm a check-in.');

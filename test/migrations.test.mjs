@@ -40,9 +40,14 @@ test('migration plan applies all columns to an older schema', () => {
     db.exec(schema.replace('  sender TEXT,\n', '')
       .replace('  to_name TEXT,\n', '')
       .replace('  subject TEXT,\n', '')
-      .replace('  release_recipients_json TEXT,\n  policy_json TEXT', '  release_recipients_json TEXT'));
+      .replace('  policy_json TEXT,\n', '')
+      .replace(/  location_[^\n]+\n/g, '')
+      .replace('  release_recipients_json TEXT,\n', '  release_recipients_json TEXT\n'));
     assert.deepEqual(migrate(db), [
       'outbox.sender', 'switch_state.policy_json', 'outbox.to_name', 'outbox.subject',
+      'switch_state.location_lat', 'switch_state.location_lon', 'switch_state.location_accuracy',
+      'switch_state.location_fix_at_ms', 'switch_state.location_received_at_ms',
+      'switch_state.location_revoked_at',
     ]);
     assert.deepEqual(migrate(db), []);
   } finally { db.close(); }

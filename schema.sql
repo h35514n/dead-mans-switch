@@ -9,7 +9,13 @@ CREATE TABLE IF NOT EXISTS switch_state (
   release_started_at INTEGER,
   release_payload TEXT,
   release_recipients_json TEXT,
-  policy_json TEXT
+  policy_json TEXT,
+  location_lat REAL,
+  location_lon REAL,
+  location_accuracy REAL,
+  location_fix_at_ms INTEGER,
+  location_received_at_ms INTEGER,
+  location_revoked_at INTEGER
 );
 INSERT OR IGNORE INTO switch_state (id, status) VALUES (1, 'unarmed');
 

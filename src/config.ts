@@ -8,6 +8,8 @@ export interface Env {
   RESEND_WEBHOOK_SECRET: string;
   RECOVERY_TOKEN_SHA256: string;
   HEALTHCHECK_PING_URL: string;
+  LOCATION_INGEST_TOKEN?: string;
+  LOCATION_SHARE_SECRET?: string;
 }
 
 export interface ReleaseRecipient {
@@ -17,6 +19,7 @@ export interface ReleaseRecipient {
   releaseSubject: string;
   message: string;
   linkUrl?: string;
+  locationLink?: boolean;
 }
 
 export interface Copy {
@@ -45,6 +48,7 @@ export interface ReleaseConfig {
   schedule: Timing;
   copy: Copy;
   recipients: ReleaseRecipient[];
+  locationBaseUrl?: string;
 }
 
 export interface ReleaseDelivery {
@@ -132,7 +136,7 @@ function linkUrl(value: unknown, setting: string): string {
 export function parseReleaseConfig(value: unknown): ReleaseConfig {
   const root = object(value, 'Configuration');
   exactKeys(root, ['from_email', 'owner', 'arming_enabled', 'display_time_zone',
-    'display_time_zone_label', 'schedule', 'copy', 'recipient_emails'], 'Configuration');
+    'display_time_zone_label', 'schedule', 'copy', 'recipient_emails', 'location_base_url'], 'Configuration');
   const fromEmail = emailAddress(root.from_email, 'from_email');
   const ownerValue = object(root.owner, 'owner');
   exactKeys(ownerValue, ['telegram_id', 'to_name', 'to_email', 'reminder_from_name'], 'owner');
@@ -182,7 +186,13 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
   const recipients = root.recipient_emails.map((entry, index): ReleaseRecipient => {
     const setting = `recipient_emails[${index}]`;
     const item = object(entry, setting);
-    exactKeys(item, ['from_name', 'to_name', 'to_email', 'subject', 'body', 'link_url'], setting);
+    exactKeys(item, ['from_name', 'to_name', 'to_email', 'subject', 'body', 'link_url', 'location_link'], setting);
+    if (item.location_link !== undefined && typeof item.location_link !== 'boolean') {
+      throw new Error(`${setting}.location_link must be true or false`);
+    }
+    if (item.location_link === true && item.link_url !== undefined) {
+      throw new Error(`${setting} cannot set both location_link and link_url`);
+    }
     return {
       fromName: headerName(item.from_name, `${setting}.from_name`),
       toName: headerName(item.to_name, `${setting}.to_name`),
@@ -190,25 +200,40 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
       releaseSubject: copyField(item.subject, `${setting}.subject`),
       message: requiredString(item.body, `${setting}.body`),
       linkUrl: item.link_url === undefined ? undefined : linkUrl(item.link_url, `${setting}.link_url`),
+      locationLink: item.location_link === true,
     };
   });
   if (new Set(recipients.map(entry => entry.toEmail)).size !== recipients.length) {
     throw new Error('Recipient addresses must be unique');
   }
+  const locationBaseUrl = root.location_base_url === undefined ? undefined
+    : linkUrl(root.location_base_url, 'location_base_url').replace(/\/$/, '');
+  if (locationBaseUrl) {
+    const url = new URL(locationBaseUrl);
+    if (url.pathname !== '/' || url.search || url.hash) {
+      throw new Error('location_base_url must be an HTTPS origin without a path, query, or fragment');
+    }
+  }
+  if (recipients.some(entry => entry.locationLink) && !locationBaseUrl) {
+    throw new Error('location_base_url is required when location_link is true');
+  }
   return { fromEmail, owner, armingEnabled: root.arming_enabled, displayTimeZone,
-    displayTimeZoneLabel, schedule, copy, recipients };
+    displayTimeZoneLabel, schedule, copy, recipients, locationBaseUrl };
 }
 
-export function releaseDeliveries(config: ReleaseConfig): ReleaseDelivery[] {
-  return config.recipients.map(entry => ({
-    recipient: entry.toEmail,
-    toName: entry.toName,
-    sender: formatMailbox(entry.fromName, config.fromEmail),
-    subject: entry.releaseSubject,
-    payload: entry.linkUrl
-      ? `${entry.message}\n\n${config.copy.linkLabel} ${entry.linkUrl}`
-      : entry.message,
-  }));
+export function releaseDeliveries(config: ReleaseConfig, locationUrl?: string): ReleaseDelivery[] {
+  return config.recipients.map(entry => {
+    if (entry.locationLink && !locationUrl) throw new Error('Location URL is missing');
+    return {
+      recipient: entry.toEmail,
+      toName: entry.toName,
+      sender: formatMailbox(entry.fromName, config.fromEmail),
+      subject: entry.releaseSubject,
+      payload: entry.linkUrl || (entry.locationLink && locationUrl)
+        ? `${entry.message}\n\n${config.copy.linkLabel} ${entry.linkUrl ?? locationUrl}`
+        : entry.message,
+    };
+  });
 }
 
 export function validateConfiguration(env: Env, config: ReleaseConfig): void {
@@ -220,4 +245,12 @@ export function validateConfiguration(env: Env, config: ReleaseConfig): void {
   }
   if (!/^https:\/\//.test(env.HEALTHCHECK_PING_URL)) throw new Error('Heartbeat URL must use HTTPS');
   if (!/^[a-f0-9]{64}$/i.test(env.RECOVERY_TOKEN_SHA256)) throw new Error('Recovery token hash must be SHA-256 hex');
+  if (config.recipients.some(entry => entry.locationLink)) {
+    if (!env.LOCATION_INGEST_TOKEN || env.LOCATION_INGEST_TOKEN.length < 32) {
+      throw new Error('LOCATION_INGEST_TOKEN must contain at least 32 characters');
+    }
+    if (!env.LOCATION_SHARE_SECRET || env.LOCATION_SHARE_SECRET.length < 32) {
+      throw new Error('LOCATION_SHARE_SECRET must contain at least 32 characters');
+    }
+  }
 }

@@ -6,6 +6,8 @@ arming_enabled: false
 display_time_zone: "America/New_York"
 # Short time zone label shown in /status.
 display_time_zone_label: "ET"
+# Deployed Worker origin. Required when a recipient uses location_link.
+# location_base_url: "https://your-worker.workers.dev"
 
 # Settings for your Telegram account and reminder email.
 owner:
@@ -65,6 +67,7 @@ recipient_emails:
     body: |-
       Read the first set of instructions.
     # Optional HTTPS link added after the body. Omit this field if unused.
+    # Remove link_url before enabling a generated location link.
     link_url: "https://example.com/archive-one"
   - from_name: "Sender Two"
     to_name: "Recipient Two"
@@ -73,4 +76,4 @@ recipient_emails:
     subject: "Instructions for recipient two"
     body: |-
       Read the second set of instructions.
-    link_url: "https://example.com/archive-two"
+    location_link: true

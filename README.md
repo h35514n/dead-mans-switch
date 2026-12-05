@@ -69,7 +69,10 @@ that are not secrets:
 - `recipient_emails`: each recipient needs `from_name`, `to_name`, `to_email`,
   `subject`, and `body`. Use a bare address for `to_email`. Use `body: |-` for
   multiple lines. `link_url` is optional; if present, it must be an HTTPS URL.
-  Omit it to send only the body, without a link label.
+  Set `location_link: true` instead to add a generated location URL. Do not set
+  both fields. Omit both to send only the body, without a link label.
+- `location_base_url`: the deployed Worker's HTTPS origin. It is required when
+  any recipient uses `location_link: true`.
 
 The Worker sends `to_name <to_email>` to Resend for test and release emails.
 It sends the owner's `to_name <to_email>` for reminders. It uses bare addresses
@@ -109,6 +112,8 @@ across deployments. For an existing Worker, its secrets remain in place.
 | `RESEND_WEBHOOK_SECRET`   | Resend webhook signing secret, including `whsec_`             |
 | `RECOVERY_TOKEN_SHA256`   | Lowercase SHA-256 hex digest of the recovery token            |
 | `HEALTHCHECK_PING_URL`    | Healthchecks.io ping URL; it authenticates check-ins          |
+| `LOCATION_INGEST_TOKEN`  | Random token of at least 32 characters for Overland uploads  |
+| `LOCATION_SHARE_SECRET`  | Separate random secret of at least 32 characters for links   |
 
 Validate the real YAML and bundle the Worker. Then deploy the unarmed Worker:
 
@@ -124,6 +129,8 @@ A new Worker starts unarmed. For a new Worker, use `npx wrangler secret put NAME
 for each available secret in the table. Wrangler prompts for its value and
 deploys a new Worker version. Set `RESEND_WEBHOOK_SECRET` after you create the
 Resend webhook. Set all six secrets before you verify delivery.
+If you enable location links, generate the two location secrets with
+`openssl rand -hex 32` and add each with `npx wrangler secret put NAME`.
 
 On an existing Worker, a Wrangler deployment removes dashboard plaintext
 variables that are absent from `wrangler.jsonc`. It preserves secrets. After
@@ -131,6 +138,27 @@ you verify the new Worker, use `npx wrangler secret list` to identify any
 obsolete secrets and remove them separately.
 
 Record the deployed `https://...workers.dev` URL.
+
+## Configure Overland location reporting
+
+Install Overland on your iPhone. Set its Server URL to
+`https://...workers.dev/location/ingest` and its Access Token to the value of
+`LOCATION_INGEST_TOKEN`. Enable tracking. Choose Significant Location tracking,
+Only Latest logging, and 100 m desired accuracy. Leave Send only on Wi-Fi off.
+In iOS Settings, allow Overland to access location Always.
+
+The Worker accepts Overland's GeoJSON and keeps only the newest valid fix, its
+accuracy, and its receipt time. It returns `{"result":"ok"}` after a
+successful upload. Overland can queue reports while offline. iOS can still
+delay or stop background reports. Send `/status` to the bot to see the last
+location fix time without coordinates.
+
+Each release cycle gets a new signed URL for recipients with
+`location_link: true`. It shows the latest fix for seven days after release.
+Rearming or sending `/revokelocation` stops access sooner. A test email uses a
+preview URL that never shows a location. The live page refreshes every 60
+seconds. It loads no map assets. Opening its OpenStreetMap link shares the
+coordinates with OpenStreetMap.
 
 In Telegram, set the bot webhook to
 `https://...workers.dev/telegram/webhook` with the same secret in the Bot API
@@ -148,7 +176,9 @@ The `GET /health` endpoint checks that the Worker can read D1.
 2. Send `/testrelease`. Ask each recipient to confirm their sender and To names,
    subject, body, and any link. Check the raw `To` header and spam folder.
 3. If you configured a link, open it in a private browser window. Confirm that
-   recipients can access it and that it will remain available.
+   recipients can access it and that it will remain available. A location test
+   link opens a preview without coordinates. Confirm that `/status` reports a
+   recent fix after Overland uploads.
 4. Open `https://...workers.dev/check-in` in a browser. Enter the recovery
    token. While unarmed, the page must say no check-in was recorded.
 5. Check that the Healthchecks.io monitor receives pings. Test its alert path
@@ -187,6 +217,10 @@ starts. D1 stores each sender, To name and address, subject, and body for
 retries. A manual address correction keeps the stored To name. Existing jobs
 keep their legacy send fields.
 
+Test Overland background travel and an offline interval for several days
+before relying on a location link. Confirm that `/status` shows the expected
+fix time. A stale fix can still appear on the release page.
+
 ## Security and limits
 
 The Telegram webhook checks its secret header and your Telegram user ID. The
@@ -200,6 +234,11 @@ The Worker bundles the plain-text messages and URLs from the ignored
 YAML config file. It also stores them in D1 after release. Resend receives each
 message when it sends the email. Do not put sensitive contents in a
 message.
+
+Cloudflare processes the latest location. Resend receives the signed URL in
+the release email. Anyone with that URL can view the fix until it expires or
+you revoke it. The URL is stored in the outbox for email retries. The page
+disables caching and loads no third-party assets.
 
 Before you publish a fork, check that Git does not track your private YAML,
 Wrangler configuration, `.dev.vars` files, or `.env` files. The tracked example

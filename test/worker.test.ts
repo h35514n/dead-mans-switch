@@ -39,6 +39,7 @@ function fixture() {
     TELEGRAM_BOT_TOKEN: 'bot-test', TELEGRAM_WEBHOOK_SECRET: 'webhook-test',
     RESEND_API_KEY: 'resend-test', RESEND_WEBHOOK_SECRET: `whsec_${Buffer.from('secret').toString('base64')}`,
     RECOVERY_TOKEN_SHA256: 'a'.repeat(64), HEALTHCHECK_PING_URL: 'https://health.example.com/ping',
+    LOCATION_INGEST_TOKEN: 'i'.repeat(64), LOCATION_SHARE_SECRET: 's'.repeat(64),
   } as unknown as Env;
   const config = parseReleaseConfig({ ...structuredClone(exampleYaml), arming_enabled: true });
   config.recipients[0].message = 'Read the first archive.';
@@ -149,7 +150,7 @@ test('fallback help lists each command on its own line', async () => {
   const f = fixture();
   try {
     assert.equal(await sendCommand(f, '/unknown', 102),
-      'Commands:\n/checkin\n/status\n/arm\n/testrelease\n/retry ID [new-email]');
+      'Commands:\n/checkin\n/status\n/arm\n/testrelease\n/revokelocation\n/retry ID [new-email]');
   } finally { f.restore(); }
 });
 
@@ -170,8 +171,8 @@ test('/testrelease sends each recipient their own content without releasing', as
       assert.equal(message.body?.subject, 'Dead man’s switch delivery test');
       assert.equal(message.body?.text,
         index === 0
-          ? '[This is a test. No release has occurred.]\n\nFirst line.\nSecond line.\n\nSee: https://example.com/new-archive\n\nPlease confirm you received this email.'
-          : '[This is a test. No release has occurred.]\n\nRead the second archive.\n\nSee: https://example.com/archive-two\n\nPlease confirm you received this email.');
+          ? '[This is a test. No release has occurred.]\n\nFirst line.\nSecond line.\n\nLast known whereabouts: https://example.com/new-archive\n\nPlease confirm you received this email.'
+          : '[This is a test. No release has occurred.]\n\nRead the second archive.\n\nLast known whereabouts: https://example.com/archive-two\n\nPlease confirm you received this email.');
     }
     assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'unarmed');
     assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 0);
@@ -232,6 +233,14 @@ test('YAML release configuration accepts multiline bodies and rejects bad fields
   assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_url: 'https://user:pass@example.com' }] }), /HTTPS URL/);
   assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_url: null }] }), /required/);
   assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_ur1: entry.link_url }] }), /unknown field/);
+  const locationEntry = { ...entry, link_url: undefined, location_link: true };
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [locationEntry] }), /location_base_url is required/);
+  assert.throws(() => parseReleaseConfig({ ...base, location_base_url: 'https://switch.example.com/path',
+    recipient_emails: [locationEntry] }), /HTTPS origin/);
+  assert.throws(() => parseReleaseConfig({ ...base, location_base_url: 'https://switch.example.com',
+    recipient_emails: [{ ...entry, location_link: true }] }), /cannot set both/);
+  assert.equal(parseReleaseConfig({ ...base, location_base_url: 'https://switch.example.com',
+    recipient_emails: [locationEntry] }).recipients[0].locationLink, true);
   assert.throws(() => parseReleaseConfig({ ...base, schedule: { ...base.schedule, reminder_after_hours: 40 } }), /Schedule must order/);
   assert.throws(() => parseReleaseConfig({ ...base, copy: { ...base.copy, test_notice: 'Normal release' } }), /identify a test/);
   assert.throws(() => parseYaml('recipient_emails: []\nrecipient_emails: []\n', { uniqueKeys: true }), /unique/);
@@ -305,11 +314,81 @@ test('late scheduled check releases once to each recipient', async () => {
     assert.equal(sends.length, 2);
     assert.deepEqual(sends.map(x => [x.body?.to, x.body?.from, x.body?.subject, x.body?.text]), [
       [['Recipient One <one@example.com>'], 'Sender One <switch@example.com>', 'Important instructions',
-        'Read the first archive.\n\nSee: https://example.com/archive-one'],
+        'Read the first archive.\n\nLast known whereabouts: https://example.com/archive-one'],
       [['Recipient Two <two@example.com>'], 'Sender Two <switch@example.com>', 'Instructions for recipient two',
-        'Read the second archive.\n\nSee: https://example.com/archive-two'],
+        'Read the second archive.\n\nLast known whereabouts: https://example.com/archive-two'],
     ]);
     assert.equal(await checkin(f.env, 100 + RELEASE_AFTER + 501, f.config), false);
+  } finally { f.restore(); }
+});
+
+function overlandPoint(lon: number, lat: number, time: number, accuracy = 25) {
+  return { type: 'Feature', geometry: { type: 'Point', coordinates: [lon, lat] },
+    properties: { timestamp: new Date(time).toISOString(), horizontal_accuracy: accuracy } };
+}
+
+async function uploadLocation(f: ReturnType<typeof fixture>, locations: unknown[], current?: unknown, token = 'i'.repeat(64)) {
+  return f.worker.fetch(new Request('https://switch.example.com/location/ingest', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ locations, ...(current === undefined ? {} : { current }) }),
+  }), f.env);
+}
+
+test('Overland ingestion accepts the newest valid fix and rejects unauthorized uploads', async () => {
+  const f = fixture();
+  try {
+    const now = Date.now() - 10000;
+    assert.equal((await uploadLocation(f, [overlandPoint(-70, 40, now)], undefined, 'bad')).status, 401);
+    assert.equal((await uploadLocation(f, [overlandPoint(-70, 40, now - 1000),
+      overlandPoint(-71, 41, now - 500)], overlandPoint(-72, 42, now))).status, 200);
+    assert.equal((await uploadLocation(f, [overlandPoint(-73, 43, now - 2000)])).status, 200);
+    const row = f.db.prepare('SELECT location_lon, location_lat, location_accuracy, location_fix_at_ms, location_received_at_ms FROM switch_state').get();
+    assert.equal(row?.location_lon, -72);
+    assert.equal(row?.location_lat, 42);
+    assert.equal(row?.location_accuracy, 25);
+    assert.equal(row?.location_fix_at_ms, now);
+    assert.ok(Number(row?.location_received_at_ms) >= now);
+    assert.equal((await uploadLocation(f, [overlandPoint(200, 40, now + 1000)])).status, 400);
+  } finally { f.restore(); }
+});
+
+test('release location link updates, expires, and can be revoked or replaced by a new cycle', async () => {
+  const f = fixture();
+  try {
+    f.config.recipients[0].linkUrl = undefined;
+    f.config.recipients[0].locationLink = true;
+    f.config.locationBaseUrl = 'https://switch.example.com';
+    const now = Math.floor(Date.now() / 1000);
+    await uploadLocation(f, [overlandPoint(-70, 40, (now - 60) * 1000)]);
+    await arm(f.env, now - RELEASE_AFTER, f.config);
+    const cycle = String(f.db.prepare('SELECT cycle_id FROM switch_state').get()?.cycle_id);
+    const signature = createHmac('sha256', 's'.repeat(64)).update(`whereabouts:${cycle}`).digest('hex');
+    const earlyLink = `https://switch.example.com/whereabouts/${cycle}/${signature}`;
+    assert.equal((await f.worker.fetch(new Request(earlyLink), f.env)).status, 404);
+    await sendCommand(f, '/testrelease', 800);
+    const previewEmail = f.sent.find(x => x.url.includes('resend.com') && sentTo(x, 'one@example.com'));
+    assert.match(String(previewEmail?.body?.text), /whereabouts\/preview/);
+    assert.equal((await f.worker.fetch(new Request('https://switch.example.com/whereabouts/preview'), f.env)).status, 200);
+    await tick(f.env, now, f.config);
+    const releaseEmail = f.sent.filter(x => x.url.includes('resend.com') && x.body?.subject === 'Important instructions').at(-1);
+    const link = String(releaseEmail?.body?.text).match(/https:\/\/switch\.example\.com\/whereabouts\/[^\s]+/)?.[0];
+    assert.ok(link);
+    const wrongLink = `${link.slice(0, -1)}${link.endsWith('0') ? '1' : '0'}`;
+    assert.equal((await f.worker.fetch(new Request(wrongLink), f.env)).status, 404);
+    const first = await f.worker.fetch(new Request(link), f.env);
+    assert.equal(first.status, 200);
+    assert.match(await first.text(), /40, -70/);
+    await uploadLocation(f, [overlandPoint(-71, 41, (now + 1) * 1000)]);
+    const updated = await f.worker.fetch(new Request(link), f.env);
+    assert.match(await updated.text(), /41, -71/);
+    assert.equal(updated.headers.get('Cache-Control'), 'no-store');
+    f.db.prepare('UPDATE switch_state SET release_started_at = ?').run(now - 7 * 86400);
+    assert.equal((await f.worker.fetch(new Request(link), f.env)).status, 404);
+    f.db.prepare('UPDATE switch_state SET release_started_at = ?').run(now);
+    assert.equal(await sendCommand(f, '/revokelocation', 801), 'Location link revoked.');
+    assert.equal((await f.worker.fetch(new Request(link), f.env)).status, 404);
+    assert.match(await arm(f.env, now + 1, f.config), /Switch armed/);
+    assert.equal((await f.worker.fetch(new Request(link), f.env)).status, 404);
   } finally { f.restore(); }
 });
 
@@ -418,7 +497,8 @@ test('outbox sender migration preserves existing jobs', () => {
 
 test('named recipient and policy migration preserves older rows', () => {
   const oldSchema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8')
-    .replace('  release_recipients_json TEXT,\n  policy_json TEXT\n', '  release_recipients_json TEXT\n')
+    .replace(/  policy_json TEXT,\n(?:  location_[^\n]+\n){5}  location_revoked_at INTEGER\n/, '')
+    .replace('  release_recipients_json TEXT,\n', '  release_recipients_json TEXT\n')
     .replace('  to_name TEXT,\n', '')
     .replace('  subject TEXT,\n', '');
   const db = new DatabaseSync(':memory:');
