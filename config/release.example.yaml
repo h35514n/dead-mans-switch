@@ -48,7 +48,7 @@ copy:
   # Request for recipient confirmation in test emails.
   test_confirmation: "Please confirm you received this email."
   # Text placed before a link URL, when one is set.
-  link_label: "See:"
+  link_label: "Last known whereabouts:"
 
 # Each release email has its own sender, recipient, subject, and body.
 # Changes take effect when release starts.

@@ -83,13 +83,20 @@ binding and 15-minute cron trigger. For a new database, apply `schema.sql`:
 npx wrangler d1 execute dead-mans-switch --remote --file=schema.sql
 ```
 
-For an existing database, apply both migrations in order before deploying the
-new Worker. Skip a migration that was already applied:
+For an existing database, `npm run deploy` checks each migration step against
+the live D1 schema. It applies missing columns before publishing the Worker.
+It also completes a migration that was only partly applied. To run this check
+without deploying, use:
 
 ```sh
-npx wrangler d1 execute dead-mans-switch --remote --file=migrations/001_outbox_sender.sql
-npx wrangler d1 execute dead-mans-switch --remote --file=migrations/002_named_recipients_and_policy.sql
+npm run migrate
 ```
+
+Use `npm run migrate -- --plan` to see missing columns without changing D1.
+
+Migration files must contain `ALTER TABLE ... ADD COLUMN ...` statements.
+The deploy step stops if it finds another statement type. Apply `schema.sql`
+once when you create a new database.
 
 Do not put secrets in either configuration file. D1 keeps the switch state
 across deployments. For an existing Worker, its secrets remain in place.
@@ -110,8 +117,9 @@ npx wrangler deploy --dry-run --config wrangler.jsonc
 npm run deploy
 ```
 
-The dry run does not deploy. Wrangler validates the YAML before every
-development run or deployment. A missing or invalid real file stops the build.
+The dry run does not deploy or run migrations. `npm run deploy` validates the
+YAML, applies missing D1 columns, then deploys. A missing or invalid real file
+stops the deployment before the database changes.
 A new Worker starts unarmed. For a new Worker, use `npx wrangler secret put NAME`
 for each available secret in the table. Wrangler prompts for its value and
 deploys a new Worker version. Set `RESEND_WEBHOOK_SECRET` after you create the

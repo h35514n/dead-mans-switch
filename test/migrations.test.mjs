@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { loadMigrations, pendingSteps } from '../scripts/migration-plan.mjs';
+
+const migrations = loadMigrations(fileURLToPath(new URL('../migrations/', import.meta.url)));
+const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+
+function migrate(db) {
+  const tables = new Map();
+  for (const table of new Set(migrations.flatMap(migration => migration.steps.map(step => step.table)))) {
+    tables.set(table, new Set(db.prepare(`SELECT name FROM pragma_table_info('${table}')`)
+      .all().map(row => row.name)));
+  }
+  const pending = pendingSteps(migrations, tables);
+  for (const step of pending) db.exec(step.sql);
+  return pending.map(step => `${step.table}.${step.column}`);
+}
+
+test('migration plan repairs a partially migrated live schema', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(schema.replace('  sender TEXT,\n', ''));
+    db.exec(`UPDATE switch_state SET status = 'released';
+      INSERT INTO outbox (cycle_id, recipient, payload, idempotency_key, status, next_attempt_at)
+      VALUES ('cycle', 'one@example.com', 'content', 'key', 'pending', 0)`);
+    assert.deepEqual(migrate(db), ['outbox.sender']);
+    assert.deepEqual(migrate(db), []);
+    assert.deepEqual({ ...db.prepare('SELECT sender, payload FROM outbox').get() },
+      { sender: null, payload: 'content' });
+    assert.equal(db.prepare('SELECT status FROM switch_state').get().status, 'released');
+  } finally { db.close(); }
+});
+
+test('migration plan applies all columns to an older schema', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(schema.replace('  sender TEXT,\n', '')
+      .replace('  to_name TEXT,\n', '')
+      .replace('  subject TEXT,\n', '')
+      .replace('  release_recipients_json TEXT,\n  policy_json TEXT', '  release_recipients_json TEXT'));
+    assert.deepEqual(migrate(db), [
+      'outbox.sender', 'switch_state.policy_json', 'outbox.to_name', 'outbox.subject',
+    ]);
+    assert.deepEqual(migrate(db), []);
+  } finally { db.close(); }
+});
