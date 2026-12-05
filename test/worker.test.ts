@@ -123,15 +123,15 @@ test('Eastern Time format follows daylight saving changes', () => {
   assert.equal(formatDisplayTime(Date.parse('2026-07-03T11:44:00Z') / 1000, config), 'Fri 7/3 07:44am ET');
 });
 
-test('/status reports check-in and prompt in Eastern Time', async () => {
+test('/status reports full check-in times in Eastern Time', async () => {
   const f = fixture();
   try {
     await arm(f.env, Date.parse('2026-12-03T12:44:00Z') / 1000, f.config);
     assert.equal(await sendCommand(f, '/status', 99),
-      'Status: Armed\nLast check-in: Thu 12/3 07:44am ET\nNext prompt: Sat 12/5\nDelivery jobs needing attention: 0');
+      'Status: Armed\nDelivery jobs needing attention: 0\nLast check-in: Thu 12/3 07:44am ET\nNext check-in: Sat 12/5 07:44am ET');
     f.db.prepare('UPDATE switch_state SET last_checkin_at = ?').run(Date.parse('2026-07-03T11:44:00Z') / 1000);
     assert.equal(await sendCommand(f, '/status', 103),
-      'Status: Armed\nLast check-in: Fri 7/3 07:44am ET\nNext prompt: Sun 7/5\nDelivery jobs needing attention: 0');
+      'Status: Armed\nDelivery jobs needing attention: 0\nLast check-in: Fri 7/3 07:44am ET\nNext check-in: Sun 7/5 07:44am ET');
   } finally { f.restore(); }
 });
 

@@ -150,8 +150,8 @@ The `GET /health` endpoint checks that the Worker can read D1.
 
 After these checks pass, set `arming_enabled: true` in the private YAML and
 redeploy. Send `/arm` to the bot. The bot confirms the initial check-in and
-reports the next prompt. Send `/status` to see the last check-in time and next
-prompt date in the configured display time zone. A valid `/checkin`, button
+reports the next prompt. Send `/status` to see the last and next check-in times
+in the configured display time zone. A valid `/checkin`, button
 press, or recovery form submission resets the clock.
 
 ## Delivery failures and maintenance

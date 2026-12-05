@@ -38,11 +38,6 @@ function formatDisplayTime(seconds: number, config: ReleaseConfig): string {
   return `${parts.weekday} ${parts.month}/${parts.day} ${parts.hour}:${parts.minute}${parts.dayPeriod.toLowerCase()} ${config.displayTimeZoneLabel}`;
 }
 
-function formatDisplayDate(seconds: number, config: ReleaseConfig): string {
-  const parts = displayParts(seconds, config);
-  return `${parts.weekday} ${parts.month}/${parts.day}`;
-}
-
 const epoch = () => Math.floor(Date.now() / 1000);
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
 const html = (body: string, status = 200) => new Response(body, {
@@ -350,11 +345,11 @@ async function telegramWebhook(request: Request, env: Env, config: ReleaseConfig
     const problems = await env.DB.prepare("SELECT COUNT(*) AS count FROM outbox WHERE status IN ('retry', 'failed', 'uncertain', 'bounced')")
       .first<{ count: number }>();
     const lines = [`Status: ${current.status[0].toUpperCase()}${current.status.slice(1)}`];
+    lines.push(`Delivery jobs needing attention: ${problems?.count ?? 0}`);
     if (current.status === 'armed' && current.last_checkin_at !== null) {
       lines.push(`Last check-in: ${formatDisplayTime(current.last_checkin_at, config)}`);
-      lines.push(`Next prompt: ${formatDisplayDate(nextCheckinAt(current.last_checkin_at, timingFor(current)), config)}`);
+      lines.push(`Next check-in: ${formatDisplayTime(nextCheckinAt(current.last_checkin_at, timingFor(current)), config)}`);
     }
-    lines.push(`Delivery jobs needing attention: ${problems?.count ?? 0}`);
     reply = lines.join('\n');
   } else if (command === '/arm') {
     reply = await arm(env, epoch(), config);
