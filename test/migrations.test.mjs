@@ -16,7 +16,7 @@ function migrate(db) {
   }
   const pending = pendingSteps(migrations, tables);
   for (const step of pending) db.exec(step.sql);
-  return pending.map(step => `${step.table}.${step.column}`);
+  return pending.map(step => step.kind === 'table' ? step.table : `${step.table}.${step.column}`);
 }
 
 test('migration plan repairs a partially migrated live schema', () => {
@@ -50,5 +50,15 @@ test('migration plan applies all columns to an older schema', () => {
       'switch_state.location_revoked_at',
     ]);
     assert.deepEqual(migrate(db), []);
+  } finally { db.close(); }
+});
+
+test('migration plan creates location history on an existing database', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(schema.replace(/CREATE TABLE IF NOT EXISTS location_fixes \([\s\S]*?\);\n/, ''));
+    assert.deepEqual(migrate(db), ['location_fixes']);
+    assert.deepEqual(migrate(db), []);
+    db.prepare('INSERT INTO location_fixes (fix_at_ms, lat, lon, received_at_ms) VALUES (1, 1, 2, 3)').run();
   } finally { db.close(); }
 });

@@ -35,7 +35,21 @@ function fixture() {
   const db = new DatabaseSync(':memory:');
   db.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
   const env = {
-    DB: { prepare: (sql: string) => new FakeStatement(db.prepare(sql)) },
+    DB: {
+      prepare: (sql: string) => new FakeStatement(db.prepare(sql)),
+      batch: async (statements: FakeStatement[]) => {
+        db.exec('BEGIN');
+        try {
+          const results = [];
+          for (const statement of statements) results.push(await statement.run());
+          db.exec('COMMIT');
+          return results;
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
+      },
+    },
     TELEGRAM_BOT_TOKEN: 'bot-test', TELEGRAM_WEBHOOK_SECRET: 'webhook-test',
     RESEND_API_KEY: 'resend-test', RESEND_WEBHOOK_SECRET: `whsec_${Buffer.from('secret').toString('base64')}`,
     RECOVERY_TOKEN_SHA256: 'a'.repeat(64), HEALTHCHECK_PING_URL: 'https://health.example.com/ping',
@@ -404,6 +418,37 @@ test('Overland ingestion accepts the newest valid fix and rejects unauthorized u
   } finally { f.restore(); }
 });
 
+test('location history keeps offline batches from three hours before the last check-in', async () => {
+  const f = fixture();
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const previousCheckin = now - 5 * 3600;
+    await arm(f.env, previousCheckin, f.config);
+    const beforeWindow = (previousCheckin - 3 * 3600) * 1000 - 1000;
+    const windowStart = (previousCheckin - 3 * 3600) * 1000;
+    const recent = (now - 2 * 3600) * 1000;
+    const newest = (now - 60) * 1000;
+    const batch = [
+      overlandPoint(-73, 43, newest),
+      overlandPoint(-71, 41, windowStart),
+      overlandPoint(-70, 40, beforeWindow),
+      overlandPoint(-72, 42, recent),
+    ];
+    assert.deepEqual(await (await uploadLocation(f, batch)).json(), { result: 'ok' });
+    assert.equal((await uploadLocation(f, batch)).status, 200);
+    assert.deepEqual(f.db.prepare('SELECT fix_at_ms FROM location_fixes ORDER BY fix_at_ms')
+      .all().map(row => row.fix_at_ms), [windowStart, recent, newest]);
+    assert.equal(f.db.prepare('SELECT location_fix_at_ms FROM switch_state').get()?.location_fix_at_ms, newest);
+
+    assert.equal(await checkin(f.env, now, f.config), true);
+    assert.deepEqual(f.db.prepare('SELECT fix_at_ms FROM location_fixes ORDER BY fix_at_ms')
+      .all().map(row => row.fix_at_ms), [recent, newest]);
+    assert.equal((await uploadLocation(f, [overlandPoint(-74, 44, windowStart)])).status, 200);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM location_fixes').get()?.n, 2);
+    assert.equal(f.db.prepare('SELECT location_fix_at_ms FROM switch_state').get()?.location_fix_at_ms, newest);
+  } finally { f.restore(); }
+});
+
 test('release location link updates, expires, and can be revoked or replaced by a new cycle', async () => {
   const f = fixture();
   try {
@@ -429,10 +474,15 @@ test('release location link updates, expires, and can be revoked or replaced by 
     assert.equal((await f.worker.fetch(new Request(wrongLink), f.env)).status, 404);
     const first = await f.worker.fetch(new Request(link), f.env);
     assert.equal(first.status, 200);
-    assert.match(await first.text(), /40, -70/);
+    const firstPage = await first.text();
+    assert.match(firstPage, /40, -70/);
+    assert.match(firstPage, /1 stored fixes/);
     await uploadLocation(f, [overlandPoint(-71, 41, (now + 1) * 1000)]);
     const updated = await f.worker.fetch(new Request(link), f.env);
-    assert.match(await updated.text(), /41, -71/);
+    const updatedPage = await updated.text();
+    assert.match(updatedPage, /41, -71/);
+    assert.match(updatedPage, /2 stored fixes/);
+    assert.ok(updatedPage.indexOf('40, -70</a>') < updatedPage.indexOf('41, -71</a>'));
     assert.equal(updated.headers.get('Cache-Control'), 'no-store');
     f.db.prepare('UPDATE switch_state SET release_started_at = ?').run(now - 7 * 86400);
     assert.equal((await f.worker.fetch(new Request(link), f.env)).status, 404);

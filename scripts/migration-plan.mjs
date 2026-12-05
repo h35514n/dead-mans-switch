@@ -16,9 +16,11 @@ export function loadMigrations(directory) {
       return {
         name,
         steps: statements.map(statement => {
-          const match = /^ALTER\s+TABLE\s+([a-z_][a-z0-9_]*)\s+ADD\s+COLUMN\s+([a-z_][a-z0-9_]*)\s+(.+)$/is.exec(statement);
-          if (!match) throw new Error(`Unsupported migration statement in ${name}: ${statement}`);
-          return { table: match[1], column: match[2], sql: `${statement};` };
+          const column = /^ALTER\s+TABLE\s+([a-z_][a-z0-9_]*)\s+ADD\s+COLUMN\s+([a-z_][a-z0-9_]*)\s+(.+)$/is.exec(statement);
+          if (column) return { kind: 'column', table: column[1], column: column[2], sql: `${statement};` };
+          const table = /^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\s*\([\s\S]+\)$/i.exec(statement);
+          if (table) return { kind: 'table', table: table[1], sql: `${statement};` };
+          throw new Error(`Unsupported migration statement in ${name}: ${statement}`);
         }),
       };
     });
@@ -26,6 +28,8 @@ export function loadMigrations(directory) {
 
 export function pendingSteps(migrations, columnsByTable) {
   return migrations.flatMap(migration => migration.steps
-    .filter(step => !columnsByTable.get(step.table)?.has(step.column))
+    .filter(step => step.kind === 'table'
+      ? !columnsByTable.get(step.table)?.size
+      : !columnsByTable.get(step.table)?.has(step.column))
     .map(step => ({ ...step, migration: migration.name })));
 }

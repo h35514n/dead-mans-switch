@@ -26,10 +26,18 @@ interface Job {
   first_attempt_at: number | null;
   attempts: number;
 }
+interface LocationRow {
+  fix_at_ms: number;
+  lat: number;
+  lon: number;
+  accuracy: number | null;
+  received_at_ms: number;
+}
 const hour = 3600;
 const day = 24 * hour;
 const legacyReleaseSubject = 'Important instructions';
 const locationLifetime = 7 * day;
+const locationLeadMs = 3 * hour * 1000;
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, '0')).join('');
 async function locationSignature(secret: string, cycle: string): Promise<string> {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
@@ -123,6 +131,10 @@ async function checkin(env: Env, now: number, config: ReleaseConfig): Promise<bo
     prompt_sent_at = NULL, reminder_sent_at = NULL, reminder_email_sent_at = NULL,
     policy_json = ? WHERE id = 1 AND status = 'armed'`)
     .bind(crypto.randomUUID(), now, JSON.stringify(config.schedule)).run();
+  if (result.meta.changes === 1) {
+    await env.DB.prepare('DELETE FROM location_fixes WHERE fix_at_ms < ?')
+      .bind(now * 1000 - locationLeadMs).run();
+  }
   return result.meta.changes === 1;
 }
 
@@ -138,6 +150,10 @@ async function arm(env: Env, now: number, config: ReleaseConfig): Promise<string
     release_payload = NULL, release_recipients_json = NULL, policy_json = ?, location_revoked_at = NULL
     WHERE id = 1 AND status IN ('unarmed', 'released')`)
     .bind(crypto.randomUUID(), now, JSON.stringify(config.schedule)).run();
+  if (result.meta.changes === 1) {
+    await env.DB.prepare('DELETE FROM location_fixes WHERE fix_at_ms < ?')
+      .bind(now * 1000 - locationLeadMs).run();
+  }
   return result.meta.changes === 1
     ? `Switch armed. First prompt is due in ${config.schedule.promptAfterHours} hours.`
     : 'Switch is already armed.';
@@ -354,26 +370,43 @@ async function ingestLocation(request: Request, env: Env): Promise<Response> {
   const fixes = candidates.map(value => parseLocation(value, now)).filter((fix): fix is LocationFix => fix !== null);
   if (candidates.length && fixes.length === 0) return json({ error: 'No valid location' }, 400);
   const latest = fixes.reduce<LocationFix | null>((best, fix) => !best || fix.fixAt > best.fixAt ? fix : best, null);
+  const row = await state(env);
+  const cutoff = (row.last_checkin_at === null ? now : row.last_checkin_at * 1000) - locationLeadMs;
+  const statements = fixes.filter(fix => fix.fixAt >= cutoff).map(fix => env.DB.prepare(`INSERT OR IGNORE INTO location_fixes
+    (fix_at_ms, lat, lon, accuracy, received_at_ms) VALUES (?, ?, ?, ?, ?)`)
+    .bind(fix.fixAt, fix.lat, fix.lon, fix.accuracy, now));
   if (latest) {
-    await env.DB.prepare(`UPDATE switch_state SET location_lat = ?, location_lon = ?,
+    statements.push(env.DB.prepare(`UPDATE switch_state SET location_lat = ?, location_lon = ?,
       location_accuracy = ?, location_fix_at_ms = ?, location_received_at_ms = ?
       WHERE id = 1 AND (location_fix_at_ms IS NULL OR location_fix_at_ms < ?)`)
-      .bind(latest.lat, latest.lon, latest.accuracy, latest.fixAt, now, latest.fixAt).run();
+      .bind(latest.lat, latest.lon, latest.accuracy, latest.fixAt, now, latest.fixAt));
   }
+  statements.push(env.DB.prepare('DELETE FROM location_fixes WHERE fix_at_ms < ?').bind(cutoff));
+  await env.DB.batch(statements);
   return json({ result: 'ok' });
 }
 
-function locationPage(row: StateRow, title = 'Last known whereabouts'): Response {
+async function locationPage(env: Env, row: StateRow, title = 'Last known whereabouts'): Promise<Response> {
   const heading = `<title>${title}</title><h1>${title}</h1>`;
+  const cutoff = (row.last_checkin_at === null ? Date.now() : row.last_checkin_at * 1000) - locationLeadMs;
+  const history = (await env.DB.prepare(`SELECT fix_at_ms, lat, lon, accuracy, received_at_ms
+    FROM location_fixes WHERE fix_at_ms >= ? ORDER BY fix_at_ms ASC`).bind(cutoff).all<LocationRow>()).results;
+  const historyRows = history.map(fix => {
+    const map = `https://www.openstreetmap.org/?mlat=${fix.lat}&mlon=${fix.lon}#map=15/${fix.lat}/${fix.lon}`;
+    return `<tr><td>${new Date(fix.fix_at_ms).toISOString()}</td><td><a href="${map}" rel="noreferrer noopener">${fix.lat}, ${fix.lon}</a></td><td>${fix.accuracy === null ? 'unknown' : `${fix.accuracy} m`}</td></tr>`;
+  }).join('');
+  const historySection = `<h2>Location history</h2><p>${history.length} stored fixes since ${new Date(cutoff).toISOString()}.</p>${history.length
+    ? `<div style="overflow-x:auto"><table><thead><tr><th>Fix time (UTC)</th><th>Coordinates</th><th>Accuracy</th></tr></thead><tbody>${historyRows}</tbody></table></div>`
+    : '<p>No fixes are stored in this window. Earlier uploads cannot be recovered.</p>'}`;
   if (row.location_lat === null || row.location_lon === null || row.location_fix_at_ms === null) {
-    return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="60">${heading}<p>No location has been received yet. Refresh this page later.</p></html>`);
+    return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="60">${heading}<p>No location has been received yet. Refresh this page later.</p>${historySection}</html>`);
   }
   const age = Math.max(0, Math.floor((Date.now() - row.location_fix_at_ms) / 60000));
   const ageText = age < 60 ? `${age} minutes` : `${Math.floor(age / 60)} hours`;
   const lat = row.location_lat;
   const lon = row.location_lon;
   const map = `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`;
-  return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><style>body{font:1.1rem system-ui;max-width:36rem;margin:3rem auto;padding:1rem}p{line-height:1.5}</style>${heading}<p>Last fix: ${new Date(row.location_fix_at_ms).toISOString()} (${ageText} ago).</p><p>Coordinates: ${lat}, ${lon}</p><p>Accuracy: ${row.location_accuracy === null ? 'unknown' : `within ${row.location_accuracy} meters`}</p><p>Received: ${row.location_received_at_ms === null ? 'unknown' : new Date(row.location_received_at_ms).toISOString()}</p><p><a href="${map}" rel="noreferrer noopener">Open in OpenStreetMap</a></p><p>This is the phone's last reported location. It may be out of date.</p></html>`);
+  return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><style>body{font:1.1rem system-ui;max-width:48rem;margin:3rem auto;padding:1rem}p{line-height:1.5}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccc}</style>${heading}<p>Last fix: ${new Date(row.location_fix_at_ms).toISOString()} (${ageText} ago).</p><p>Coordinates: ${lat}, ${lon}</p><p>Accuracy: ${row.location_accuracy === null ? 'unknown' : `within ${row.location_accuracy} meters`}</p><p>Received: ${row.location_received_at_ms === null ? 'unknown' : new Date(row.location_received_at_ms).toISOString()}</p><p><a href="${map}" rel="noreferrer noopener">Open in OpenStreetMap</a></p><p>This is the phone's last reported location. It may be out of date.</p>${historySection}</html>`);
 }
 
 async function whereabouts(request: Request, env: Env): Promise<Response> {
@@ -387,10 +420,10 @@ async function whereabouts(request: Request, env: Env): Promise<Response> {
   }
   const expected = await locationSignature(env.LOCATION_SHARE_SECRET, match[1]);
   if (expected !== match[2].toLowerCase()) return json({ error: 'Not found' }, 404);
-  return locationPage(row);
+  return locationPage(env, row);
 }
 
-function previewForm(message = 'This is a test. No release occurred. Enter your recovery token to view your latest location.'): Response {
+function previewForm(message = 'This is a test. No release occurred. Enter your recovery token to view your location history.'): Response {
   return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Location preview</title><h1>Location preview</h1><p>${message}</p><form method="post" action="/whereabouts/preview"><label>Recovery token<input name="token" type="password" required autocomplete="off"></label><button type="submit">View location</button></form></html>`);
 }
 
@@ -417,7 +450,7 @@ async function previewLocation(request: Request, env: Env): Promise<Response> {
   if (expires <= epoch() || expires > epoch() + 900) return json({ error: 'Not found' }, 404);
   const expected = await locationSignature(env.LOCATION_SHARE_SECRET, `preview:${expires}`);
   if (match[2].toLowerCase() !== expected) return json({ error: 'Not found' }, 404);
-  return locationPage(await state(env), 'Location preview');
+  return locationPage(env, await state(env), 'Location preview');
 }
 
 async function verifyResend(request: Request, body: string, secret: string): Promise<boolean> {

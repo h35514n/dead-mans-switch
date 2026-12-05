@@ -96,11 +96,12 @@ without deploying, use:
 npm run migrate
 ```
 
-Use `npm run migrate -- --plan` to see missing columns without changing D1.
+Use `npm run migrate -- --plan` to see missing schema steps without changing D1.
 
-Migration files must contain `ALTER TABLE ... ADD COLUMN ...` statements.
-The deploy step stops if it finds another statement type. Apply `schema.sql`
-once when you create a new database.
+Migration files can contain `ALTER TABLE ... ADD COLUMN ...` or
+`CREATE TABLE IF NOT EXISTS ...` statements. The deploy step stops if it
+finds another statement type. Apply `schema.sql` once when you create a new
+database.
 
 Do not put secrets in either configuration file. D1 keeps the switch state
 across deployments. For an existing Worker, its secrets remain in place.
@@ -148,18 +149,23 @@ Install Overland on your iPhone. Set its Server URL to
 Only Latest logging, and 100 m desired accuracy. Leave Send only on Wi-Fi off.
 In iOS Settings, allow Overland to access location Always.
 
-The Worker accepts Overland's GeoJSON and keeps only the newest valid fix, its
-accuracy, and its receipt time. It returns `{"result":"ok"}` after a
-successful upload. Overland can queue reports while offline. iOS can still
-delay or stop background reports. Send `/status` to the bot to see the last
-location fix time without coordinates.
+The Worker accepts Overland's GeoJSON. It keeps the latest fix and a history
+of fixes from three hours before the last check-in onward. It accepts offline
+batches and ignores duplicate fixes. A new check-in removes older history.
+Before the first check-in, it keeps a rolling three-hour window. History
+starts with the first upload after this feature is deployed. Earlier uploads
+cannot be recovered. The Worker returns `{"result":"ok"}` after a successful
+upload. Overland can queue reports while offline. iOS can still delay or
+stop background reports. Send `/status` to the bot to see the last location
+fix time without coordinates.
 
 Each release cycle gets a new signed URL for recipients with
-`location_link: true`. It shows the latest fix for seven days after release.
+`location_link: true`. It shows the latest fix and the available history for
+seven days after release. The page lists fix times, coordinates, and accuracy.
 Rearming or sending `/revokelocation` stops access sooner. A test email uses a
 preview URL that shows no location until you enter the recovery token. After
-authentication, the preview shows the actual latest fix for 15 minutes, even
-while the switch is armed or unarmed. Open
+authentication, the preview shows the actual latest fix and history for 15
+minutes, even while the switch is armed or unarmed. Open
 `https://...workers.dev/whereabouts/preview` to test it directly. The live page
 refreshes every 60 seconds. It loads no map assets. Opening its OpenStreetMap
 link shares the coordinates with OpenStreetMap.
@@ -239,10 +245,11 @@ YAML config file. It also stores them in D1 after release. Resend receives each
 message when it sends the email. Do not put sensitive contents in a
 message.
 
-Cloudflare processes the latest location. Resend receives the signed URL in
-the release email. Anyone with that URL can view the fix until it expires or
-you revoke it. The URL is stored in the outbox for email retries. The page
-disables caching and loads no third-party assets.
+Cloudflare processes the latest location and stored history. Resend receives
+the signed URL in the release email. Anyone with that URL can view the fixes
+until it expires or you revoke it. The URL is stored in the outbox for email
+retries. The page disables caching and loads no third-party assets. History
+remains in D1 until a later check-in removes it.
 
 Before you publish a fork, check that Git does not track your private YAML,
 Wrangler configuration, `.dev.vars` files, or `.env` files. The tracked example

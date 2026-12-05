@@ -44,24 +44,25 @@ const tables = new Map();
 for (const table of new Set(migrations.flatMap(migration => migration.steps.map(step => step.table)))) {
   tables.set(table, columns(table));
 }
-if ([...tables.values()].some(names => names.size === 0)) {
+if (migrations.flatMap(migration => migration.steps).some(step =>
+  step.kind === 'column' && !tables.get(step.table)?.size)) {
   throw new Error('D1 schema is missing. Apply schema.sql before deploying.');
 }
 
 const pending = pendingSteps(migrations, tables);
 for (const step of pending) {
   if (planOnly) {
-    console.log(`Pending ${step.migration}: ${step.table}.${step.column}`);
+    console.log(`Pending ${step.migration}: ${step.kind === 'table' ? step.table : `${step.table}.${step.column}`}`);
     continue;
   }
   try {
     execute(['--command', step.sql]);
   } catch (error) {
     // A concurrent deploy can add the column after the schema read.
-    if (!columns(step.table).has(step.column)) throw error;
+    if (step.kind === 'table' ? !columns(step.table).size : !columns(step.table).has(step.column)) throw error;
   }
-  tables.get(step.table).add(step.column);
-  console.log(`Applied ${step.migration}: ${step.table}.${step.column}`);
+  tables.set(step.table, columns(step.table));
+  console.log(`Applied ${step.migration}: ${step.kind === 'table' ? step.table : `${step.table}.${step.column}`}`);
 }
 if (!planOnly) console.log('D1 migrations are current.');
 else if (pending.length === 0) console.log('No pending D1 migrations.');

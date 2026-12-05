@@ -19,6 +19,14 @@ CREATE TABLE IF NOT EXISTS switch_state (
 );
 INSERT OR IGNORE INTO switch_state (id, status) VALUES (1, 'unarmed');
 
+CREATE TABLE IF NOT EXISTS location_fixes (
+  fix_at_ms INTEGER PRIMARY KEY,
+  lat REAL NOT NULL,
+  lon REAL NOT NULL,
+  accuracy REAL,
+  received_at_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   cycle_id TEXT NOT NULL,
