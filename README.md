@@ -70,7 +70,8 @@ that are not secrets:
   `subject`, and `body`. Use a bare address for `to_email`. Use `body: |-` for
   multiple lines. `link_url` is optional; if present, it must be an HTTPS URL.
   Set `location_link: true` instead to add a generated location URL. Do not set
-  both fields. Omit both to send only the body, without a link label.
+  both fields. Set `link_label` for each recipient with either kind of link.
+  Omit both link fields to send only the body, without a link label.
 - `location_base_url`: the deployed Worker's HTTPS origin. It is required when
   any recipient uses `location_link: true`.
 

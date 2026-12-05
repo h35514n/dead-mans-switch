@@ -20,6 +20,7 @@ export interface ReleaseRecipient {
   message: string;
   linkUrl?: string;
   locationLink?: boolean;
+  linkLabel?: string;
 }
 
 export interface Copy {
@@ -31,7 +32,6 @@ export interface Copy {
   testSubject: string;
   testNotice: string;
   testConfirmation: string;
-  linkLabel: string;
 }
 
 export interface ReleaseConfig {
@@ -165,7 +165,7 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
   const copyValue = object(root.copy, 'copy');
   exactKeys(copyValue, ['checkin_button', 'telegram_prompt', 'telegram_reminder',
     'owner_reminder_subject', 'owner_reminder_text', 'test_subject',
-    'test_notice', 'test_confirmation', 'link_label'], 'copy');
+    'test_notice', 'test_confirmation'], 'copy');
   const copy = {
     checkinButton: copyField(copyValue.checkin_button, 'copy.checkin_button'),
     telegramPrompt: copyField(copyValue.telegram_prompt, 'copy.telegram_prompt', true),
@@ -175,7 +175,6 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
     testSubject: copyField(copyValue.test_subject, 'copy.test_subject'),
     testNotice: copyField(copyValue.test_notice, 'copy.test_notice'),
     testConfirmation: copyField(copyValue.test_confirmation, 'copy.test_confirmation'),
-    linkLabel: copyField(copyValue.link_label, 'copy.link_label'),
   };
   if (!/test/i.test(copy.testNotice) || !/no release/i.test(copy.testNotice)) {
     throw new Error('copy.test_notice must identify a test and state that no release occurred');
@@ -186,12 +185,15 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
   const recipients = root.recipient_emails.map((entry, index): ReleaseRecipient => {
     const setting = `recipient_emails[${index}]`;
     const item = object(entry, setting);
-    exactKeys(item, ['from_name', 'to_name', 'to_email', 'subject', 'body', 'link_url', 'location_link'], setting);
+    exactKeys(item, ['from_name', 'to_name', 'to_email', 'subject', 'body', 'link_url', 'location_link', 'link_label'], setting);
     if (item.location_link !== undefined && typeof item.location_link !== 'boolean') {
       throw new Error(`${setting}.location_link must be true or false`);
     }
     if (item.location_link === true && item.link_url !== undefined) {
       throw new Error(`${setting} cannot set both location_link and link_url`);
+    }
+    if ((item.location_link === true || item.link_url !== undefined) && item.link_label === undefined) {
+      throw new Error(`${setting}.link_label is required when a link is set`);
     }
     return {
       fromName: headerName(item.from_name, `${setting}.from_name`),
@@ -201,6 +203,7 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
       message: requiredString(item.body, `${setting}.body`),
       linkUrl: item.link_url === undefined ? undefined : linkUrl(item.link_url, `${setting}.link_url`),
       locationLink: item.location_link === true,
+      linkLabel: item.link_label === undefined ? undefined : copyField(item.link_label, `${setting}.link_label`),
     };
   });
   if (new Set(recipients.map(entry => entry.toEmail)).size !== recipients.length) {
@@ -224,13 +227,14 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
 export function releaseDeliveries(config: ReleaseConfig, locationUrl?: string): ReleaseDelivery[] {
   return config.recipients.map(entry => {
     if (entry.locationLink && !locationUrl) throw new Error('Location URL is missing');
+    if ((entry.linkUrl || entry.locationLink) && !entry.linkLabel) throw new Error('Link label is missing');
     return {
       recipient: entry.toEmail,
       toName: entry.toName,
       sender: formatMailbox(entry.fromName, config.fromEmail),
       subject: entry.releaseSubject,
       payload: entry.linkUrl || (entry.locationLink && locationUrl)
-        ? `${entry.message}\n\n${config.copy.linkLabel} ${entry.linkUrl ?? locationUrl}`
+        ? `${entry.message}\n\n${entry.linkLabel} ${entry.linkUrl ?? locationUrl}`
         : entry.message,
     };
   });
