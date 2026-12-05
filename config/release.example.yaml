@@ -1,0 +1,76 @@
+# Verified sender address for all emails. Use a bare address.
+from_email: "switch@example.com"
+# Allow /arm only after setup checks pass. Redeploy after changing this.
+arming_enabled: false
+# IANA time zone used in /status dates and times.
+display_time_zone: "America/New_York"
+# Short time zone label shown in /status.
+display_time_zone_label: "ET"
+
+# Settings for your Telegram account and reminder email.
+owner:
+  # Numeric Telegram user ID allowed to control the switch.
+  telegram_id: "123"
+  # Display name in the To header of owner reminders.
+  to_name: "Owner"
+  # Bare address that receives owner reminders.
+  to_email: "owner@example.com"
+  # Display name in the From header of owner reminders.
+  reminder_from_name: "Switch"
+
+# These numbers are hours since your last check-in.
+# Changes apply when you next arm the switch or check in.
+schedule:
+  # Ask you to check in on Telegram after this many hours.
+  prompt_after_hours: 48
+  # Remind you on Telegram and by email after this many hours.
+  reminder_after_hours: 60
+  # Send the release emails after this many hours without a check-in.
+  release_after_hours: 72
+
+# Outbound text and email subjects. Deadline templates can use
+# {{hours_until_release}} where noted.
+copy:
+  # Label on the Telegram check-in button.
+  checkin_button: "Check in"
+  # First Telegram prompt; supports {{hours_until_release}}.
+  telegram_prompt: "Please check in. Your deadline is {{hours_until_release}} hours away."
+  # Later Telegram reminder; supports {{hours_until_release}}.
+  telegram_reminder: "Reminder: please check in. Your deadline is {{hours_until_release}} hours away."
+  # Subject of the owner reminder email.
+  owner_reminder_subject: "Dead man’s switch check-in reminder"
+  # Owner reminder body; supports {{hours_until_release}}.
+  owner_reminder_text: "Please check in through Telegram or your recovery check-in page. Your deadline is {{hours_until_release}} hours away."
+  # Subject of each /testrelease email.
+  test_subject: "Dead man’s switch delivery test"
+  # Test prefix. Must say this is a test and no release occurred.
+  test_notice: "[This is a test. No release has occurred.]"
+  # Request for recipient confirmation in test emails.
+  test_confirmation: "Please confirm you received this email."
+  # Text placed before a link URL, when one is set.
+  link_label: "See:"
+
+# Each release email has its own sender, recipient, subject, and body.
+# Changes take effect when release starts.
+recipient_emails:
+  # Display name in the From header for this recipient.
+  - from_name: "Sender One"
+    # Display name in the To header for this recipient.
+    to_name: "Recipient One"
+    # Bare recipient address used for delivery and job lookup.
+    to_email: "one@example.com"
+    # Subject of this recipient's release email.
+    subject: "Important instructions"
+    # Text sent to this recipient.
+    body: |-
+      Read the first set of instructions.
+    # Optional HTTPS link added after the body. Omit this field if unused.
+    link_url: "https://example.com/archive-one"
+  - from_name: "Sender Two"
+    to_name: "Recipient Two"
+    to_email: "two@example.com"
+    # Subject of this recipient's release email.
+    subject: "Instructions for recipient two"
+    body: |-
+      Read the second set of instructions.
+    link_url: "https://example.com/archive-two"

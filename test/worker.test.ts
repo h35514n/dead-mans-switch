@@ -1,0 +1,520 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createHash, createHmac } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { parse as parseYaml } from 'yaml';
+import { arm, checkin, createWorker, formatDisplayTime, tick } from '../src/index.ts';
+import { dueActions, LEGACY_TIMING } from '../src/policy.ts';
+import type { Env } from '../src/config.ts';
+import { parseReleaseConfig, releaseDeliveries, validateConfiguration } from '../src/config.ts';
+
+const PROMPT_AFTER = 48 * 3600;
+const REMIND_AFTER = 60 * 3600;
+const RELEASE_AFTER = 72 * 3600;
+const exampleYaml = parseYaml(readFileSync(new URL('../config/release.example.yaml', import.meta.url), 'utf8'));
+
+function sentTo(message: { body?: Record<string, unknown> }, address: string): boolean {
+  const to = (message.body?.to as string[] | undefined)?.[0];
+  return to === address || to?.endsWith(`<${address}>`) === true;
+}
+
+class FakeStatement {
+  private statement: ReturnType<DatabaseSync['prepare']>;
+  private values: unknown[];
+  constructor(statement: ReturnType<DatabaseSync['prepare']>, values: unknown[] = []) {
+    this.statement = statement;
+    this.values = values;
+  }
+  bind(...values: unknown[]) { return new FakeStatement(this.statement, values); }
+  run() { const result = this.statement.run(...this.values as []); return Promise.resolve({ meta: { changes: result.changes } }); }
+  first<T>() { return Promise.resolve((this.statement.get(...this.values as []) as T | undefined) ?? null); }
+  all<T>() { return Promise.resolve({ results: this.statement.all(...this.values as []) as T[] }); }
+}
+function fixture() {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
+  const env = {
+    DB: { prepare: (sql: string) => new FakeStatement(db.prepare(sql)) },
+    TELEGRAM_BOT_TOKEN: 'bot-test', TELEGRAM_WEBHOOK_SECRET: 'webhook-test',
+    RESEND_API_KEY: 'resend-test', RESEND_WEBHOOK_SECRET: `whsec_${Buffer.from('secret').toString('base64')}`,
+    RECOVERY_TOKEN_SHA256: 'a'.repeat(64), HEALTHCHECK_PING_URL: 'https://health.example.com/ping',
+  } as unknown as Env;
+  const config = parseReleaseConfig({ ...structuredClone(exampleYaml), arming_enabled: true });
+  config.recipients[0].message = 'Read the first archive.';
+  config.recipients[1].message = 'Read the second archive.';
+  const worker = createWorker(config);
+  const sent: Array<{ url: string; body?: Record<string, unknown>; key?: string }> = [];
+  let failRecipient = '';
+  let failTelegram = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+    const key = new Headers(init?.headers).get('Idempotency-Key') ?? undefined;
+    sent.push({ url, body, key });
+    if (url.includes('telegram.org') && failTelegram) return Response.json({ ok: false }, { status: 503 });
+    if (url.includes('resend.com') && sentTo({ body }, failRecipient)) return Response.json({ error: 'temporary' }, { status: 503 });
+    if (url.includes('resend.com')) return Response.json({ id: `email-${sent.length}` });
+    if (url.includes('telegram.org')) return Response.json({ ok: true });
+    return new Response('ok');
+  };
+  return {
+    db, env, config, worker, sent,
+    setFailRecipient: (value: string) => { failRecipient = value; },
+    setFailTelegram: (value: boolean) => { failTelegram = value; },
+    restore: () => { globalThis.fetch = originalFetch; db.close(); },
+  };
+}
+
+async function sendCommand(f: ReturnType<typeof fixture>, command: string, updateId: number): Promise<string> {
+  const request = new Request('https://switch.example.com/telegram/webhook', {
+    method: 'POST',
+    headers: { 'X-Telegram-Bot-Api-Secret-Token': 'webhook-test' },
+    body: JSON.stringify({ update_id: updateId, message: { from: { id: 123 }, chat: { id: 123 }, text: command } }),
+  });
+  assert.equal((await f.worker.fetch(request, f.env)).status, 200);
+  return String(f.sent.at(-1)?.body?.text);
+}
+
+test('timing boundaries are exact', () => {
+  const state = { status: 'armed' as const, cycle_id: 'x', last_checkin_at: 100,
+    prompt_sent_at: null, reminder_sent_at: null, reminder_email_sent_at: null, release_started_at: null };
+  assert.deepEqual(dueActions(state, 100 + PROMPT_AFTER - 1, LEGACY_TIMING), { prompt: false, reminder: false, reminderEmail: false, release: false });
+  assert.equal(dueActions(state, 100 + PROMPT_AFTER, LEGACY_TIMING).prompt, true);
+  assert.equal(dueActions(state, 100 + REMIND_AFTER, LEGACY_TIMING).reminderEmail, true);
+  assert.deepEqual(dueActions(state, 100 + RELEASE_AFTER, LEGACY_TIMING), { prompt: false, reminder: false, reminderEmail: false, release: true });
+});
+
+test('timing changes start with the next check-in', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    f.config.schedule = { promptAfterHours: 2, reminderAfterHours: 3, releaseAfterHours: 4 };
+    await tick(f.env, 100 + 4 * 3600, f.config);
+    assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'armed');
+    assert.equal(f.sent.filter(x => x.url.includes('resend.com')).length, 0);
+    assert.equal(await checkin(f.env, 100 + 5 * 3600, f.config), true);
+    await tick(f.env, 100 + 7 * 3600, f.config);
+    const prompt = f.sent.find(x => x.url.includes('telegram.org') &&
+      String(x.body?.text).startsWith('Please check in.'));
+    assert.equal(prompt?.body?.text, 'Please check in. Your deadline is 2 hours away.');
+    await tick(f.env, 100 + 9 * 3600, f.config);
+    assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'released');
+  } finally { f.restore(); }
+});
+
+test('an armed cycle without a timing snapshot keeps the old deadlines', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    f.db.exec('UPDATE switch_state SET policy_json = NULL');
+    f.config.schedule = { promptAfterHours: 2, reminderAfterHours: 3, releaseAfterHours: 4 };
+    await tick(f.env, 100 + 4 * 3600, f.config);
+    assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'armed');
+    await tick(f.env, 100 + RELEASE_AFTER, f.config);
+    assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'released');
+  } finally { f.restore(); }
+});
+
+test('Eastern Time format follows daylight saving changes', () => {
+  const config = parseReleaseConfig({ ...structuredClone(exampleYaml), arming_enabled: true });
+  assert.equal(formatDisplayTime(Date.parse('2026-12-03T12:44:00Z') / 1000, config), 'Thu 12/3 07:44am ET');
+  assert.equal(formatDisplayTime(Date.parse('2026-07-03T11:44:00Z') / 1000, config), 'Fri 7/3 07:44am ET');
+});
+
+test('/status reports check-in and prompt in Eastern Time', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, Date.parse('2026-12-03T12:44:00Z') / 1000, f.config);
+    assert.equal(await sendCommand(f, '/status', 99),
+      'Status: Armed\nLast check-in: Thu 12/3 07:44am ET\nNext prompt: Sat 12/5\nDelivery jobs needing attention: 0');
+    f.db.prepare('UPDATE switch_state SET last_checkin_at = ?').run(Date.parse('2026-07-03T11:44:00Z') / 1000);
+    assert.equal(await sendCommand(f, '/status', 103),
+      'Status: Armed\nLast check-in: Fri 7/3 07:44am ET\nNext prompt: Sun 7/5\nDelivery jobs needing attention: 0');
+  } finally { f.restore(); }
+});
+
+test('/status shows unarmed and released states with delivery problems', async () => {
+  const f = fixture();
+  try {
+    assert.equal(await sendCommand(f, '/status', 100), 'Status: Unarmed\nDelivery jobs needing attention: 0');
+    f.db.exec("UPDATE switch_state SET status = 'released'");
+    f.db.exec("INSERT INTO outbox (cycle_id, recipient, payload, idempotency_key, status, next_attempt_at) VALUES ('cycle', 'one@example.com', 'text', 'key', 'failed', 0)");
+    assert.equal(await sendCommand(f, '/status', 101), 'Status: Released\nDelivery jobs needing attention: 1');
+  } finally { f.restore(); }
+});
+
+test('fallback help lists each command on its own line', async () => {
+  const f = fixture();
+  try {
+    assert.equal(await sendCommand(f, '/unknown', 102),
+      'Commands:\n/checkin\n/status\n/arm\n/testrelease\n/retry ID [new-email]');
+  } finally { f.restore(); }
+});
+
+test('/testrelease sends each recipient their own content without releasing', async () => {
+  const f = fixture();
+  try {
+    f.config.recipients[0].message = 'First line.\nSecond line.';
+    f.config.recipients[0].linkUrl = 'https://example.com/new-archive';
+    assert.equal(await sendCommand(f, '/testrelease', 104),
+      'Test emails accepted by Resend. Ask each recipient to confirm receipt.');
+    const emails = f.sent.filter(x => x.url.includes('resend.com'));
+    assert.equal(emails.length, 2);
+    for (const [index, message] of emails.entries()) {
+      assert.deepEqual(message.body?.to, [index === 0
+        ? 'Recipient One <one@example.com>' : 'Recipient Two <two@example.com>']);
+      assert.equal(message.body?.from, index === 0
+        ? 'Sender One <switch@example.com>' : 'Sender Two <switch@example.com>');
+      assert.equal(message.body?.subject, 'Dead man’s switch delivery test');
+      assert.equal(message.body?.text,
+        index === 0
+          ? '[This is a test. No release has occurred.]\n\nFirst line.\nSecond line.\n\nSee: https://example.com/new-archive\n\nPlease confirm you received this email.'
+          : '[This is a test. No release has occurred.]\n\nRead the second archive.\n\nSee: https://example.com/archive-two\n\nPlease confirm you received this email.');
+    }
+    assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'unarmed');
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 0);
+  } finally { f.restore(); }
+});
+
+test('named email settings appear in the To and From headers', async () => {
+  const f = fixture();
+  try {
+    f.config.fromEmail = 'sender@example.com';
+    f.config.owner.toName = 'Owner';
+    f.config.owner.toEmail = 'owner@example.com';
+    f.config.owner.reminderFromName = 'Sender';
+    f.config.recipients = [{ fromName: 'Custom Sender', toName: 'Recipient',
+      toEmail: 'recipient@example.com', releaseSubject: 'Recipient instructions',
+      message: 'Read the archive.', linkUrl: 'https://example.com/archive' }];
+    validateConfiguration(f.env, f.config);
+    assert.deepEqual(releaseDeliveries(f.config).map(x => x.recipient), ['recipient@example.com']);
+    await sendCommand(f, '/testrelease', 105);
+    const testEmail = f.sent.find(x => x.url.includes('resend.com'));
+    assert.equal(testEmail?.body?.from, 'Custom Sender <sender@example.com>');
+    assert.deepEqual(testEmail?.body?.to, ['Recipient <recipient@example.com>']);
+    await arm(f.env, 100, f.config);
+    await tick(f.env, 100 + REMIND_AFTER, f.config);
+    const reminder = f.sent.filter(x => x.url.includes('resend.com')).at(-1);
+    assert.deepEqual(reminder?.body?.to, ['Owner <owner@example.com>']);
+    assert.equal(reminder?.body?.from, 'Sender <sender@example.com>');
+    await tick(f.env, 100 + RELEASE_AFTER, f.config);
+    const release = f.sent.filter(x => x.url.includes('resend.com')).at(-1);
+    assert.deepEqual(release?.body?.to, ['Recipient <recipient@example.com>']);
+    assert.equal(f.db.prepare('SELECT recipient FROM outbox').get()?.recipient, 'recipient@example.com');
+    assert.equal(f.db.prepare('SELECT to_name FROM outbox').get()?.to_name, 'Recipient');
+  } finally { f.restore(); }
+});
+
+test('release configuration rejects duplicate and invalid addresses', () => {
+  const base = structuredClone(exampleYaml);
+  const entry = base.recipient_emails[0];
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [entry, { ...entry, to_email: 'ONE@EXAMPLE.COM' }] }), /unique/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, to_email: 'Recipient <not-an-address>' }] }), /bare email address/);
+});
+
+test('YAML release configuration accepts multiline bodies and rejects bad fields', () => {
+  const example = parseReleaseConfig(exampleYaml);
+  assert.deepEqual(example.recipients.map(x => x.toEmail), ['one@example.com', 'two@example.com']);
+  const base = structuredClone(exampleYaml);
+  const entry = { ...base.recipient_emails[0], body: 'First line.\nSecond line.' };
+  assert.equal(parseReleaseConfig({ ...base, recipient_emails: [entry] }).recipients[0].message, 'First line.\nSecond line.');
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, body: '' }] }), /body is required/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, subject: '' }] }), /subject is required/);
+  assert.throws(() => parseReleaseConfig({ ...base, copy: { ...base.copy, release_subject: 'Old setting' } }), /unknown field/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipients: [entry] }), /unknown field/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, from_name: 'Bad\nName' }] }), /invalid characters/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, to_name: 'Last, First' }] }), /invalid characters/);
+  assert.equal(parseReleaseConfig({ ...base, owner: { ...base.owner, telegram_id: 123 } }).owner.telegramId, '123');
+  assert.throws(() => parseReleaseConfig({ ...base, owner: { ...base.owner, telegram_id: 0 } }), /positive numeric ID/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_url: 'http://example.com' }] }), /HTTPS URL/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_url: 'https://user:pass@example.com' }] }), /HTTPS URL/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_url: null }] }), /required/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_ur1: entry.link_url }] }), /unknown field/);
+  assert.throws(() => parseReleaseConfig({ ...base, schedule: { ...base.schedule, reminder_after_hours: 40 } }), /Schedule must order/);
+  assert.throws(() => parseReleaseConfig({ ...base, copy: { ...base.copy, test_notice: 'Normal release' } }), /identify a test/);
+  assert.throws(() => parseYaml('recipient_emails: []\nrecipient_emails: []\n', { uniqueKeys: true }), /unique/);
+});
+
+test('an omitted link URL sends only the recipient body', async () => {
+  const base = structuredClone(exampleYaml);
+  const { link_url: _link, ...recipient } = base.recipient_emails[0];
+  const config = parseReleaseConfig({ ...base, recipient_emails: [recipient] });
+  assert.equal(releaseDeliveries(config)[0].payload, recipient.body);
+  const f = fixture();
+  try {
+    f.config.recipients[0].linkUrl = undefined;
+    await sendCommand(f, '/testrelease', 107);
+    const email = f.sent.find(x => x.url.includes('resend.com') && sentTo(x, 'one@example.com'));
+    assert.equal(email?.body?.text,
+      '[This is a test. No release has occurred.]\n\nRead the first archive.\n\nPlease confirm you received this email.');
+  } finally { f.restore(); }
+});
+
+test('check-in resets the clock and prevents old-cycle release', async () => {
+  const f = fixture();
+  try {
+    assert.match(await arm(f.env, 100, f.config), /armed/);
+    await tick(f.env, 100 + PROMPT_AFTER, f.config);
+    assert.equal(f.sent.filter(x => x.url.includes('sendMessage')).length, 1);
+    assert.equal(await checkin(f.env, 100 + RELEASE_AFTER - 1, f.config), true);
+    await tick(f.env, 100 + RELEASE_AFTER, f.config);
+    assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'armed');
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 0);
+  } finally { f.restore(); }
+});
+
+test('60-hour reminder uses Telegram and owner email once', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    await tick(f.env, 100 + REMIND_AFTER, f.config);
+    await tick(f.env, 100 + REMIND_AFTER + 900, f.config);
+    assert.equal(f.sent.filter(x => x.url.includes('sendMessage')).length, 1);
+    const reminders = f.sent.filter(x => x.url.includes('resend.com'));
+    assert.equal(reminders.length, 1);
+    assert.deepEqual(reminders[0].body?.to, ['Owner <owner@example.com>']);
+    assert.equal(reminders[0].body?.subject, f.config.copy.ownerReminderSubject);
+    assert.equal(reminders[0].body?.text,
+      'Please check in through Telegram or your recovery check-in page. Your deadline is 12 hours away.');
+  } finally { f.restore(); }
+});
+
+test('owner email still sends when Telegram reminder fails', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    f.setFailTelegram(true);
+    await assert.rejects(tick(f.env, 100 + REMIND_AFTER, f.config), /Reminder delivery failed/);
+    assert.equal(f.sent.filter(x => x.url.includes('resend.com')).length, 1);
+    f.setFailTelegram(false);
+    await tick(f.env, 100 + REMIND_AFTER + 900, f.config);
+    assert.equal(f.sent.filter(x => x.url.includes('resend.com')).length, 1);
+  } finally { f.restore(); }
+});
+
+test('late scheduled check releases once to each recipient', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    await Promise.all([tick(f.env, 100 + RELEASE_AFTER + 500, f.config), tick(f.env, 100 + RELEASE_AFTER + 500, f.config)]);
+    assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'released');
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 2);
+    const sends = f.sent.filter(x => x.url.includes('resend.com'));
+    assert.equal(sends.length, 2);
+    assert.deepEqual(sends.map(x => [x.body?.to, x.body?.from, x.body?.subject, x.body?.text]), [
+      [['Recipient One <one@example.com>'], 'Sender One <switch@example.com>', 'Important instructions',
+        'Read the first archive.\n\nSee: https://example.com/archive-one'],
+      [['Recipient Two <two@example.com>'], 'Sender Two <switch@example.com>', 'Instructions for recipient two',
+        'Read the second archive.\n\nSee: https://example.com/archive-two'],
+    ]);
+    assert.equal(await checkin(f.env, 100 + RELEASE_AFTER + 501, f.config), false);
+  } finally { f.restore(); }
+});
+
+test('release uses the current recipient and content settings', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    f.config.fromEmail = 'current@example.com';
+    f.config.copy.linkLabel = 'Open:';
+    f.config.recipients[0] = {
+      fromName: 'Current Sender', toName: 'Current Recipient',
+      toEmail: 'current-recipient@example.com', releaseSubject: 'Current instructions',
+      message: 'Current message.',
+      linkUrl: 'https://example.com/current',
+    };
+    await tick(f.env, 100 + RELEASE_AFTER, f.config);
+    const send = f.sent.find(x => x.url.includes('resend.com') && sentTo(x, 'current-recipient@example.com'));
+    assert.deepEqual(send?.body?.to, ['Current Recipient <current-recipient@example.com>']);
+    assert.equal(send?.body?.from, 'Current Sender <current@example.com>');
+    assert.equal(send?.body?.subject, 'Current instructions');
+    assert.equal(send?.body?.text, 'Current message.\n\nOpen: https://example.com/current');
+    assert.equal(f.db.prepare('SELECT recipient FROM outbox WHERE id = 1').get()?.recipient,
+      'current-recipient@example.com');
+  } finally { f.restore(); }
+});
+
+test('failed send retries with one idempotency key', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    f.setFailRecipient('one@example.com');
+    await assert.rejects(tick(f.env, 100 + RELEASE_AFTER, f.config), /needs attention/);
+    f.config.recipients[0].fromName = 'Changed Sender';
+    f.config.recipients[0].toName = 'Changed Recipient';
+    f.config.recipients[0].toEmail = 'changed-recipient@example.com';
+    f.config.recipients[0].message = 'Changed instructions.';
+    f.config.recipients[0].linkUrl = 'https://example.com/changed';
+    f.config.fromEmail = 'changed@example.com';
+    f.config.recipients[0].releaseSubject = 'Changed subject';
+    f.setFailRecipient('');
+    await tick(f.env, 100 + RELEASE_AFTER + 901, f.config);
+    const sends = f.sent.filter(x => x.url.includes('resend.com') && sentTo(x, 'one@example.com'));
+    assert.equal(sends.length, 2);
+    assert.equal(sends[0].key, sends[1].key);
+    assert.equal(sends[0].body?.from, 'Sender One <switch@example.com>');
+    assert.equal(sends[1].body?.from, sends[0].body?.from);
+    assert.deepEqual(sends[1].body?.to, sends[0].body?.to);
+    assert.equal(sends[1].body?.subject, sends[0].body?.subject);
+    assert.equal(sends[1].body?.text, sends[0].body?.text);
+  } finally { f.restore(); }
+});
+
+test('manual address correction keeps the release sender and content', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    await tick(f.env, 100 + RELEASE_AFTER, f.config);
+    const job = f.db.prepare('SELECT id, to_name, sender, subject, payload FROM outbox WHERE recipient = ?').get('one@example.com');
+    f.db.prepare("UPDATE outbox SET status = 'bounced' WHERE id = ?").run(job?.id as number);
+    f.config.recipients[0].message = 'Changed instructions.';
+    assert.match(await sendCommand(f, `/retry ${job?.id} corrected@example.com`, 106), /queued/);
+    await tick(f.env, Math.floor(Date.now() / 1000), f.config);
+    const corrected = f.sent.filter(x => x.url.includes('resend.com') && sentTo(x, 'corrected@example.com'));
+    assert.equal(corrected.length, 1);
+    assert.deepEqual(corrected[0].body?.to, ['Recipient One <corrected@example.com>']);
+    assert.equal(corrected[0].body?.from, job?.sender);
+    assert.equal(corrected[0].body?.subject, job?.subject);
+    assert.equal(corrected[0].body?.text, job?.payload);
+  } finally { f.restore(); }
+});
+
+test('legacy release snapshots and outbox jobs still send', async () => {
+  const f = fixture();
+  try {
+    f.db.prepare(`UPDATE switch_state SET status = 'released', cycle_id = 'legacy',
+      release_payload = ?, release_recipients_json = ? WHERE id = 1`)
+      .run('Legacy instructions.\n\nSee: https://example.com/legacy', '["one@example.com","two@example.com"]');
+    f.db.prepare(`INSERT INTO outbox
+      (cycle_id, recipient, payload, idempotency_key, status, next_attempt_at)
+      VALUES ('legacy', 'one@example.com', 'Legacy instructions.\n\nSee: https://example.com/legacy',
+        'release/legacy/0', 'pending', 0)`).run();
+    await tick(f.env, 100, f.config);
+    const sends = f.sent.filter(x => x.url.includes('resend.com'));
+    assert.equal(sends.length, 2);
+    assert.equal(sends[0].body?.from, f.config.fromEmail);
+    assert.equal(sends[0].body?.text, 'Legacy instructions.\n\nSee: https://example.com/legacy');
+    assert.equal(sends[1].body?.from, f.config.fromEmail);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 2);
+  } finally { f.restore(); }
+});
+
+test('outbox sender migration preserves existing jobs', () => {
+  const oldSchema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8').replace('  sender TEXT,\n', '');
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(oldSchema);
+    db.prepare(`INSERT INTO outbox
+      (cycle_id, recipient, payload, idempotency_key, status, next_attempt_at)
+      VALUES ('legacy', 'one@example.com', 'Legacy text', 'release/legacy/0', 'pending', 0)`).run();
+    db.exec(readFileSync(new URL('../migrations/001_outbox_sender.sql', import.meta.url), 'utf8'));
+    const row = db.prepare('SELECT sender, payload FROM outbox').get();
+    assert.equal(row?.sender, null);
+    assert.equal(row?.payload, 'Legacy text');
+  } finally { db.close(); }
+});
+
+test('named recipient and policy migration preserves older rows', () => {
+  const oldSchema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8')
+    .replace('  release_recipients_json TEXT,\n  policy_json TEXT\n', '  release_recipients_json TEXT\n')
+    .replace('  to_name TEXT,\n', '')
+    .replace('  subject TEXT,\n', '');
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(oldSchema);
+    db.prepare(`INSERT INTO outbox
+      (cycle_id, recipient, sender, payload, idempotency_key, status, next_attempt_at)
+      VALUES ('legacy', 'one@example.com', 'Sender <switch@example.com>',
+        'Legacy text', 'release/legacy/0', 'pending', 0)`).run();
+    db.exec(readFileSync(new URL('../migrations/002_named_recipients_and_policy.sql', import.meta.url), 'utf8'));
+    const job = db.prepare('SELECT recipient, to_name, subject, payload FROM outbox').get();
+    assert.equal(job?.recipient, 'one@example.com');
+    assert.equal(job?.to_name, null);
+    assert.equal(job?.subject, null);
+    assert.equal(job?.payload, 'Legacy text');
+    assert.equal(db.prepare('SELECT policy_json FROM switch_state').get()?.policy_json, null);
+  } finally { db.close(); }
+});
+
+test('uncertain send does not retry after the 24-hour key window', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    f.setFailRecipient('one@example.com');
+    await assert.rejects(tick(f.env, 100 + RELEASE_AFTER, f.config));
+    f.setFailRecipient('');
+    await assert.rejects(tick(f.env, 100 + RELEASE_AFTER + 24 * 3600 + 900, f.config));
+    assert.equal(f.sent.filter(x => x.url.includes('resend.com') && sentTo(x, 'one@example.com')).length, 1);
+    assert.equal(f.db.prepare("SELECT status FROM outbox WHERE recipient = 'one@example.com'").get()?.status, 'uncertain');
+  } finally { f.restore(); }
+});
+
+test('duplicate Telegram webhook does not record a second check-in', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    const update = JSON.stringify({ update_id: 42, message: { from: { id: 123 }, chat: { id: 123 }, text: '/checkin' } });
+    const request = () => new Request('https://switch.example.com/telegram/webhook', {
+      method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': 'webhook-test' }, body: update,
+    });
+    assert.equal((await f.worker.fetch(request(), f.env)).status, 200);
+    const first = f.db.prepare('SELECT cycle_id FROM switch_state').get()?.cycle_id;
+    assert.equal((await f.worker.fetch(request(), f.env)).status, 200);
+    assert.equal(f.db.prepare('SELECT cycle_id FROM switch_state').get()?.cycle_id, first);
+  } finally { f.restore(); }
+});
+
+test('Telegram rejects missing secret and ignores another user', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    const before = f.db.prepare('SELECT cycle_id FROM switch_state').get()?.cycle_id;
+    const body = JSON.stringify({ update_id: 51, message: { from: { id: 999 }, chat: { id: 999 }, text: '/checkin' } });
+    const unauthorized = new Request('https://switch.example.com/telegram/webhook', { method: 'POST', body });
+    assert.equal((await f.worker.fetch(unauthorized, f.env)).status, 401);
+    const otherUser = new Request('https://switch.example.com/telegram/webhook', {
+      method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': 'webhook-test' }, body,
+    });
+    assert.equal((await f.worker.fetch(otherUser, f.env)).status, 200);
+    assert.equal(f.db.prepare('SELECT cycle_id FROM switch_state').get()?.cycle_id, before);
+  } finally { f.restore(); }
+});
+
+test('recovery form requires its token and an armed switch', async () => {
+  const f = fixture();
+  try {
+    const token = 'recovery-token';
+    f.env.RECOVERY_TOKEN_SHA256 = createHash('sha256').update(token).digest('hex');
+    await arm(f.env, 100, f.config);
+    const request = (value: string) => new Request('https://switch.example.com/check-in', {
+      method: 'POST', body: new URLSearchParams({ token: value }),
+    });
+    const before = f.db.prepare('SELECT cycle_id FROM switch_state').get()?.cycle_id;
+    assert.match(await (await f.worker.fetch(request('wrong'), f.env)).text(), /Invalid token/);
+    assert.equal(f.db.prepare('SELECT cycle_id FROM switch_state').get()?.cycle_id, before);
+    assert.match(await (await f.worker.fetch(request(token), f.env)).text(), /Check-in confirmed/);
+    assert.notEqual(f.db.prepare('SELECT cycle_id FROM switch_state').get()?.cycle_id, before);
+  } finally { f.restore(); }
+});
+
+test('signed Resend delivery events update jobs once', async () => {
+  const f = fixture();
+  try {
+    await arm(f.env, 100, f.config);
+    await tick(f.env, 100 + RELEASE_AFTER, f.config);
+    const emailId = String(f.db.prepare('SELECT email_id FROM outbox ORDER BY id LIMIT 1').get()?.email_id);
+    const body = JSON.stringify({ type: 'email.delivered', data: { email_id: emailId, to: ['one@example.com'] } });
+    const id = 'event-1';
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = createHmac('sha256', 'secret').update(`${id}.${timestamp}.${body}`).digest('base64');
+    const request = () => new Request('https://switch.example.com/resend/webhook', {
+      method: 'POST', headers: { 'svix-id': id, 'svix-timestamp': timestamp, 'svix-signature': `v1,${signature}` }, body,
+    });
+    assert.equal((await f.worker.fetch(request(), f.env)).status, 200);
+    assert.equal((await f.worker.fetch(request(), f.env)).status, 200);
+    assert.equal(f.db.prepare('SELECT status FROM outbox WHERE email_id = ?').get(emailId)?.status, 'delivered');
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM email_events').get()?.n, 1);
+  } finally { f.restore(); }
+});

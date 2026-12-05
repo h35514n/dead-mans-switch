@@ -1,0 +1,223 @@
+import type { Timing } from './policy.ts';
+
+export interface Env {
+  DB: D1Database;
+  TELEGRAM_BOT_TOKEN: string;
+  TELEGRAM_WEBHOOK_SECRET: string;
+  RESEND_API_KEY: string;
+  RESEND_WEBHOOK_SECRET: string;
+  RECOVERY_TOKEN_SHA256: string;
+  HEALTHCHECK_PING_URL: string;
+}
+
+export interface ReleaseRecipient {
+  fromName: string;
+  toName: string;
+  toEmail: string;
+  releaseSubject: string;
+  message: string;
+  linkUrl?: string;
+}
+
+export interface Copy {
+  checkinButton: string;
+  telegramPrompt: string;
+  telegramReminder: string;
+  ownerReminderSubject: string;
+  ownerReminderText: string;
+  testSubject: string;
+  testNotice: string;
+  testConfirmation: string;
+  linkLabel: string;
+}
+
+export interface ReleaseConfig {
+  fromEmail: string;
+  owner: {
+    telegramId: string;
+    toName: string;
+    toEmail: string;
+    reminderFromName: string;
+  };
+  armingEnabled: boolean;
+  displayTimeZone: string;
+  displayTimeZoneLabel: string;
+  schedule: Timing;
+  copy: Copy;
+  recipients: ReleaseRecipient[];
+}
+
+export interface ReleaseDelivery {
+  recipient: string;
+  toName: string | null;
+  sender: string;
+  subject: string;
+  payload: string;
+}
+
+function object(value: unknown, setting: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${setting} must be a mapping`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function exactKeys(value: Record<string, unknown>, keys: string[], setting: string): void {
+  const unexpected = Object.keys(value).filter(key => !keys.includes(key));
+  if (unexpected.length) throw new Error(`${setting} has unknown field: ${unexpected[0]}`);
+}
+
+function requiredString(value: unknown, setting: string): string {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${setting} is required`);
+  return value.trim();
+}
+
+function headerName(value: unknown, setting: string): string {
+  const name = requiredString(value, setting);
+  if (/[<>,"\\;:\x00-\x1f\x7f]/.test(name)) throw new Error(`${setting} has invalid characters`);
+  return name;
+}
+
+export function emailAddress(value: unknown, setting: string): string {
+  const address = requiredString(value, setting);
+  if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(address)) {
+    throw new Error(`${setting} must contain a bare email address`);
+  }
+  return address.toLowerCase();
+}
+
+export function formatMailbox(name: string | null, address: string): string {
+  return name ? `${name} <${address}>` : address;
+}
+
+function hours(value: unknown, setting: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) <= 0) {
+    throw new Error(`${setting} must be a positive whole number`);
+  }
+  return value as number;
+}
+
+function telegramId(value: unknown): string {
+  const id = typeof value === 'number' && Number.isSafeInteger(value)
+    ? String(value) : requiredString(value, 'owner.telegram_id');
+  if (!/^[1-9]\d*$/.test(id)) throw new Error('owner.telegram_id must be a positive numeric ID');
+  return id;
+}
+
+function copyField(value: unknown, setting: string, allowHours = false): string {
+  const text = requiredString(value, setting);
+  for (const match of text.matchAll(/{{([^{}]+)}}/g)) {
+    if (!allowHours || match[1] !== 'hours_until_release') {
+      throw new Error(`${setting} has an unsupported placeholder`);
+    }
+  }
+  return text;
+}
+
+export function renderDeadlineCopy(template: string, hoursUntilRelease: number): string {
+  return template.replaceAll('{{hours_until_release}}', String(hoursUntilRelease));
+}
+
+function linkUrl(value: unknown, setting: string): string {
+  const input = requiredString(value, setting);
+  let url: URL;
+  try { url = new URL(input); }
+  catch { throw new Error(`${setting} must be an HTTPS URL`); }
+  if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || /\s/.test(input)) {
+    throw new Error(`${setting} must be an HTTPS URL`);
+  }
+  return input;
+}
+
+export function parseReleaseConfig(value: unknown): ReleaseConfig {
+  const root = object(value, 'Configuration');
+  exactKeys(root, ['from_email', 'owner', 'arming_enabled', 'display_time_zone',
+    'display_time_zone_label', 'schedule', 'copy', 'recipient_emails'], 'Configuration');
+  const fromEmail = emailAddress(root.from_email, 'from_email');
+  const ownerValue = object(root.owner, 'owner');
+  exactKeys(ownerValue, ['telegram_id', 'to_name', 'to_email', 'reminder_from_name'], 'owner');
+  const owner = {
+    telegramId: telegramId(ownerValue.telegram_id),
+    toName: headerName(ownerValue.to_name, 'owner.to_name'),
+    toEmail: emailAddress(ownerValue.to_email, 'owner.to_email'),
+    reminderFromName: headerName(ownerValue.reminder_from_name, 'owner.reminder_from_name'),
+  };
+  if (typeof root.arming_enabled !== 'boolean') throw new Error('arming_enabled must be true or false');
+  const displayTimeZone = requiredString(root.display_time_zone, 'display_time_zone');
+  try { new Intl.DateTimeFormat('en-US', { timeZone: displayTimeZone }); }
+  catch { throw new Error('display_time_zone must be a valid IANA time zone'); }
+  const displayTimeZoneLabel = headerName(root.display_time_zone_label, 'display_time_zone_label');
+  const scheduleValue = object(root.schedule, 'schedule');
+  exactKeys(scheduleValue, ['prompt_after_hours', 'reminder_after_hours', 'release_after_hours'], 'schedule');
+  const schedule = {
+    promptAfterHours: hours(scheduleValue.prompt_after_hours, 'schedule.prompt_after_hours'),
+    reminderAfterHours: hours(scheduleValue.reminder_after_hours, 'schedule.reminder_after_hours'),
+    releaseAfterHours: hours(scheduleValue.release_after_hours, 'schedule.release_after_hours'),
+  };
+  if (schedule.promptAfterHours >= schedule.reminderAfterHours ||
+    schedule.reminderAfterHours >= schedule.releaseAfterHours) {
+    throw new Error('Schedule must order prompt, reminder, then release');
+  }
+  const copyValue = object(root.copy, 'copy');
+  exactKeys(copyValue, ['checkin_button', 'telegram_prompt', 'telegram_reminder',
+    'owner_reminder_subject', 'owner_reminder_text', 'test_subject',
+    'test_notice', 'test_confirmation', 'link_label'], 'copy');
+  const copy = {
+    checkinButton: copyField(copyValue.checkin_button, 'copy.checkin_button'),
+    telegramPrompt: copyField(copyValue.telegram_prompt, 'copy.telegram_prompt', true),
+    telegramReminder: copyField(copyValue.telegram_reminder, 'copy.telegram_reminder', true),
+    ownerReminderSubject: copyField(copyValue.owner_reminder_subject, 'copy.owner_reminder_subject'),
+    ownerReminderText: copyField(copyValue.owner_reminder_text, 'copy.owner_reminder_text', true),
+    testSubject: copyField(copyValue.test_subject, 'copy.test_subject'),
+    testNotice: copyField(copyValue.test_notice, 'copy.test_notice'),
+    testConfirmation: copyField(copyValue.test_confirmation, 'copy.test_confirmation'),
+    linkLabel: copyField(copyValue.link_label, 'copy.link_label'),
+  };
+  if (!/test/i.test(copy.testNotice) || !/no release/i.test(copy.testNotice)) {
+    throw new Error('copy.test_notice must identify a test and state that no release occurred');
+  }
+  if (!Array.isArray(root.recipient_emails) || root.recipient_emails.length === 0) {
+    throw new Error('Configuration needs at least one recipient');
+  }
+  const recipients = root.recipient_emails.map((entry, index): ReleaseRecipient => {
+    const setting = `recipient_emails[${index}]`;
+    const item = object(entry, setting);
+    exactKeys(item, ['from_name', 'to_name', 'to_email', 'subject', 'body', 'link_url'], setting);
+    return {
+      fromName: headerName(item.from_name, `${setting}.from_name`),
+      toName: headerName(item.to_name, `${setting}.to_name`),
+      toEmail: emailAddress(item.to_email, `${setting}.to_email`),
+      releaseSubject: copyField(item.subject, `${setting}.subject`),
+      message: requiredString(item.body, `${setting}.body`),
+      linkUrl: item.link_url === undefined ? undefined : linkUrl(item.link_url, `${setting}.link_url`),
+    };
+  });
+  if (new Set(recipients.map(entry => entry.toEmail)).size !== recipients.length) {
+    throw new Error('Recipient addresses must be unique');
+  }
+  return { fromEmail, owner, armingEnabled: root.arming_enabled, displayTimeZone,
+    displayTimeZoneLabel, schedule, copy, recipients };
+}
+
+export function releaseDeliveries(config: ReleaseConfig): ReleaseDelivery[] {
+  return config.recipients.map(entry => ({
+    recipient: entry.toEmail,
+    toName: entry.toName,
+    sender: formatMailbox(entry.fromName, config.fromEmail),
+    subject: entry.releaseSubject,
+    payload: entry.linkUrl
+      ? `${entry.message}\n\n${config.copy.linkLabel} ${entry.linkUrl}`
+      : entry.message,
+  }));
+}
+
+export function validateConfiguration(env: Env, config: ReleaseConfig): void {
+  if (!config.recipients.length) throw new Error('Configuration needs at least one recipient');
+  for (const key of ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET',
+    'RESEND_API_KEY', 'RESEND_WEBHOOK_SECRET', 'RECOVERY_TOKEN_SHA256',
+    'HEALTHCHECK_PING_URL'] as const) {
+    if (!env[key]) throw new Error(`${key} is required`);
+  }
+  if (!/^https:\/\//.test(env.HEALTHCHECK_PING_URL)) throw new Error('Heartbeat URL must use HTTPS');
+  if (!/^[a-f0-9]{64}$/i.test(env.RECOVERY_TOKEN_SHA256)) throw new Error('Recovery token hash must be SHA-256 hex');
+}

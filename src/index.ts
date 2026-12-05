@@ -1,0 +1,431 @@
+import { emailAddress, formatMailbox, releaseDeliveries, renderDeadlineCopy, validateConfiguration } from './config.ts';
+import type { Env, ReleaseConfig, ReleaseDelivery } from './config.ts';
+import { dueActions, LEGACY_TIMING, nextCheckinAt } from './policy.ts';
+import type { SwitchState, Timing } from './policy.ts';
+
+interface StateRow extends SwitchState {
+  release_payload: string | null;
+  release_recipients_json: string | null;
+  policy_json: string | null;
+}
+interface Job {
+  id: number;
+  cycle_id: string;
+  recipient: string;
+  to_name: string | null;
+  sender: string | null;
+  subject: string | null;
+  payload: string;
+  idempotency_key: string;
+  first_attempt_at: number | null;
+  attempts: number;
+}
+const hour = 3600;
+const day = 24 * hour;
+const legacyReleaseSubject = 'Important instructions';
+function displayParts(seconds: number, config: ReleaseConfig): Record<string, string> {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: config.displayTimeZone, weekday: 'short', month: 'numeric', day: 'numeric',
+    hour: '2-digit', minute: '2-digit', hour12: true,
+  });
+  return Object.fromEntries(
+    formatter.formatToParts(seconds * 1000).map(part => [part.type, part.value]),
+  );
+}
+
+function formatDisplayTime(seconds: number, config: ReleaseConfig): string {
+  const parts = displayParts(seconds, config);
+  return `${parts.weekday} ${parts.month}/${parts.day} ${parts.hour}:${parts.minute}${parts.dayPeriod.toLowerCase()} ${config.displayTimeZoneLabel}`;
+}
+
+function formatDisplayDate(seconds: number, config: ReleaseConfig): string {
+  const parts = displayParts(seconds, config);
+  return `${parts.weekday} ${parts.month}/${parts.day}`;
+}
+
+const epoch = () => Math.floor(Date.now() / 1000);
+const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
+const html = (body: string, status = 200) => new Response(body, {
+  status,
+  headers: {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'",
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+  },
+});
+const page = (message: string) => html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Check in</title><style>body{font:1.1rem system-ui;max-width:32rem;margin:3rem auto;padding:1rem}input,button{font:inherit;padding:.6rem;width:100%;box-sizing:border-box;margin:.5rem 0}</style><h1>Check in</h1><p>${message}</p><form method="post" action="/check-in"><label>Recovery token<input name="token" type="password" required autocomplete="off"></label><button type="submit">Confirm check-in</button></form></html>`);
+
+async function state(env: Env): Promise<StateRow> {
+  const row = await env.DB.prepare('SELECT * FROM switch_state WHERE id = 1').first<StateRow>();
+  if (!row) throw new Error('Database not initialized; apply schema.sql');
+  return row;
+}
+
+function timingFor(row: StateRow): Timing {
+  if (!row.policy_json) return LEGACY_TIMING;
+  const timing = JSON.parse(row.policy_json) as Timing;
+  if (!Number.isSafeInteger(timing.promptAfterHours) ||
+    !Number.isSafeInteger(timing.reminderAfterHours) ||
+    !Number.isSafeInteger(timing.releaseAfterHours) ||
+    timing.promptAfterHours <= 0 || timing.promptAfterHours >= timing.reminderAfterHours ||
+    timing.reminderAfterHours >= timing.releaseAfterHours) {
+    throw new Error('Cycle timing snapshot is invalid');
+  }
+  return timing;
+}
+
+async function telegram(env: Env, config: ReleaseConfig, text: string, button = false): Promise<void> {
+  const body: Record<string, unknown> = { chat_id: config.owner.telegramId, text };
+  if (button) body.reply_markup = { inline_keyboard: [[{ text: config.copy.checkinButton, callback_data: 'checkin' }]] };
+  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok || !(await response.json() as { ok?: boolean }).ok) throw new Error(`Telegram send failed: ${response.status}`);
+}
+
+async function answerCallback(env: Env, id: string, text: string): Promise<void> {
+  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ callback_query_id: id, text }), signal: AbortSignal.timeout(10000),
+  });
+}
+
+async function email(env: Env, from: string, to: string, subject: string, text: string, key: string): Promise<string> {
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': key },
+    body: JSON.stringify({ from, to: [to], subject, text }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(`Resend ${response.status}: ${(await response.text()).slice(0, 200)}`);
+  const result = await response.json() as { id?: string };
+  if (!result.id) throw new Error('Resend returned no email ID');
+  return result.id;
+}
+
+async function checkin(env: Env, now: number, config: ReleaseConfig): Promise<boolean> {
+  const result = await env.DB.prepare(`UPDATE switch_state SET cycle_id = ?, last_checkin_at = ?,
+    prompt_sent_at = NULL, reminder_sent_at = NULL, reminder_email_sent_at = NULL,
+    policy_json = ? WHERE id = 1 AND status = 'armed'`)
+    .bind(crypto.randomUUID(), now, JSON.stringify(config.schedule)).run();
+  return result.meta.changes === 1;
+}
+
+async function arm(env: Env, now: number, config: ReleaseConfig): Promise<string> {
+  if (!config.armingEnabled) return 'Arming is disabled. Complete the setup checks first.';
+  validateConfiguration(env, config);
+  const outstanding = await env.DB.prepare("SELECT id FROM outbox WHERE status IN ('pending', 'sending', 'retry', 'uncertain', 'failed', 'bounced') LIMIT 1")
+    .first<{ id: number }>();
+  if (outstanding) return `Resolve release job ${outstanding.id} before rearming.`;
+  const result = await env.DB.prepare(`UPDATE switch_state SET status = 'armed', cycle_id = ?,
+    last_checkin_at = ?, prompt_sent_at = NULL, reminder_sent_at = NULL,
+    reminder_email_sent_at = NULL, release_started_at = NULL,
+    release_payload = NULL, release_recipients_json = NULL, policy_json = ?
+    WHERE id = 1 AND status IN ('unarmed', 'released')`)
+    .bind(crypto.randomUUID(), now, JSON.stringify(config.schedule)).run();
+  return result.meta.changes === 1
+    ? `Switch armed. First prompt is due in ${config.schedule.promptAfterHours} hours.`
+    : 'Switch is already armed.';
+}
+
+async function release(env: Env, row: StateRow, now: number, config: ReleaseConfig): Promise<void> {
+  const deliveries = releaseDeliveries(config);
+  await env.DB.prepare(`UPDATE switch_state SET status = 'released', release_started_at = ?,
+    release_payload = ?, release_recipients_json = ?
+    WHERE id = 1 AND status = 'armed' AND cycle_id = ? AND last_checkin_at = ?`)
+    .bind(now, null, JSON.stringify(deliveries), row.cycle_id, row.last_checkin_at).run();
+}
+
+function snapshotDeliveries(row: StateRow, config: ReleaseConfig): ReleaseDelivery[] {
+  if (!row.release_recipients_json) throw new Error('Release snapshot is missing');
+  const snapshot: unknown = JSON.parse(row.release_recipients_json);
+  if (!Array.isArray(snapshot) || snapshot.length === 0) throw new Error('Release snapshot is invalid');
+  if (snapshot.every(item => typeof item === 'string')) {
+    if (!row.release_payload) throw new Error('Legacy release payload is missing');
+    return snapshot.map(recipient => ({ recipient, toName: null, sender: config.fromEmail,
+      subject: legacyReleaseSubject, payload: row.release_payload! }));
+  }
+  if (!snapshot.every(item => item && typeof item === 'object' &&
+    typeof item.recipient === 'string' && typeof item.sender === 'string' && typeof item.payload === 'string')) {
+    throw new Error('Release snapshot is invalid');
+  }
+  return snapshot.map(item => ({
+    recipient: item.recipient,
+    toName: typeof item.toName === 'string' ? item.toName : null,
+    sender: item.sender,
+    subject: typeof item.subject === 'string' ? item.subject : legacyReleaseSubject,
+    payload: item.payload,
+  }));
+}
+
+async function ensureOutbox(env: Env, row: StateRow, now: number, config: ReleaseConfig): Promise<void> {
+  if (!row.cycle_id) throw new Error('Release snapshot is missing');
+  const deliveries = snapshotDeliveries(row, config);
+  for (let i = 0; i < deliveries.length; i++) {
+    const delivery = deliveries[i];
+    await env.DB.prepare(`INSERT OR IGNORE INTO outbox
+      (cycle_id, recipient, to_name, sender, subject, payload, idempotency_key, status, next_attempt_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
+      .bind(row.cycle_id, delivery.recipient, delivery.toName, delivery.sender, delivery.subject,
+        delivery.payload, `release/${row.cycle_id}/${i}`, now).run();
+  }
+}
+
+async function processOutbox(env: Env, now: number, config: ReleaseConfig): Promise<void> {
+  const jobs = await env.DB.prepare(`SELECT id, cycle_id, recipient, to_name, sender, subject, payload, idempotency_key,
+    first_attempt_at, attempts FROM outbox WHERE
+    (status IN ('pending', 'retry') AND next_attempt_at <= ?) OR
+    (status = 'sending' AND lease_until <= ?) ORDER BY id LIMIT 20`).bind(now, now).all<Job>();
+  for (const job of jobs.results) {
+    const claimed = await env.DB.prepare(`UPDATE outbox SET status = 'sending', lease_until = ?,
+      first_attempt_at = COALESCE(first_attempt_at, ?), attempts = attempts + 1
+      WHERE id = ? AND ((status IN ('pending', 'retry') AND next_attempt_at <= ?) OR
+      (status = 'sending' AND lease_until <= ?))`)
+      .bind(now + 120, now, job.id, now, now).run();
+    if (claimed.meta.changes !== 1) continue;
+    if (job.first_attempt_at !== null && now - job.first_attempt_at >= day) {
+      await env.DB.prepare("UPDATE outbox SET status = 'uncertain', last_error = 'Idempotency window expired' WHERE id = ?")
+        .bind(job.id).run();
+      continue;
+    }
+    try {
+      const id = await email(env, job.sender ?? config.fromEmail,
+        formatMailbox(job.to_name, job.recipient), job.subject ?? legacyReleaseSubject,
+        job.payload, job.idempotency_key);
+      await env.DB.prepare("UPDATE outbox SET status = 'accepted', email_id = ?, lease_until = NULL WHERE id = ?")
+        .bind(id, job.id).run();
+      await reconcileEvents(env, id);
+    } catch (error) {
+      const message = String(error).slice(0, 300);
+      await env.DB.prepare(`UPDATE outbox SET status = 'retry', lease_until = NULL,
+        next_attempt_at = ?, last_error = ? WHERE id = ?`).bind(now + 900, message, job.id).run();
+      console.error(`Release email failed for job ${job.id}: ${message}`);
+    }
+  }
+  const problem = await env.DB.prepare(`SELECT id, status FROM outbox
+    WHERE status IN ('retry', 'failed', 'uncertain', 'bounced') LIMIT 1`).first<{ id: number; status: string }>();
+  if (problem) throw new Error(`Release delivery needs attention: job ${problem.id} is ${problem.status}`);
+}
+
+async function reconcileEvents(env: Env, emailId: string): Promise<void> {
+  const event = await env.DB.prepare(`SELECT kind FROM email_events WHERE email_id = ?
+    ORDER BY received_at DESC LIMIT 1`).bind(emailId).first<{ kind: string }>();
+  if (event?.kind === 'email.delivered') {
+    await env.DB.prepare("UPDATE outbox SET status = 'delivered' WHERE email_id = ? AND status = 'accepted'")
+      .bind(emailId).run();
+  } else if (event?.kind === 'email.bounced' || event?.kind === 'email.failed' || event?.kind === 'email.suppressed') {
+    await env.DB.prepare("UPDATE outbox SET status = 'bounced' WHERE email_id = ?")
+      .bind(emailId).run();
+  }
+}
+
+async function repairJob(env: Env, jobId: number, replacement: string | undefined, now: number): Promise<string> {
+  if (!Number.isSafeInteger(jobId) || jobId < 1) return 'Use a valid job ID.';
+  let corrected: string | undefined;
+  if (replacement) {
+    try { corrected = emailAddress(replacement, 'replacement'); }
+    catch { return 'Use a valid email address.'; }
+  }
+  const job = await env.DB.prepare('SELECT id, recipient, status FROM outbox WHERE id = ?')
+    .bind(jobId).first<{ id: number; recipient: string; status: string }>();
+  if (!job || !['bounced', 'failed', 'uncertain'].includes(job.status)) return 'Job is not eligible for manual retry.';
+  const recipient = corrected ?? job.recipient;
+  await env.DB.prepare(`UPDATE outbox SET recipient = ?, idempotency_key = ?,
+    status = 'retry', email_id = NULL, first_attempt_at = NULL, next_attempt_at = ?,
+    lease_until = NULL, attempts = 0, last_error = NULL WHERE id = ?`)
+    .bind(recipient, `manual/${crypto.randomUUID()}`, now, jobId).run();
+  return `Job ${jobId} queued for ${recipient}. The next scheduled check will send it.`;
+}
+
+async function tick(env: Env, now: number, config: ReleaseConfig): Promise<void> {
+  let row = await state(env);
+  const timing = timingFor(row);
+  const actions = dueActions(row, now, timing);
+  if (actions.release) {
+    await release(env, row, now, config);
+    row = await state(env);
+  }
+  if (row.status === 'released') {
+    await ensureOutbox(env, row, now, config);
+    await processOutbox(env, now, config);
+  } else if (row.status === 'armed') {
+    const failures: unknown[] = [];
+    if (actions.prompt) {
+      try {
+        await telegram(env, config,
+          renderDeadlineCopy(config.copy.telegramPrompt,
+            timing.releaseAfterHours - timing.promptAfterHours), true);
+        await env.DB.prepare('UPDATE switch_state SET prompt_sent_at = ? WHERE id = 1 AND cycle_id = ? AND prompt_sent_at IS NULL')
+          .bind(now, row.cycle_id).run();
+      } catch (error) { failures.push(error); }
+    }
+    if (actions.reminderEmail) {
+      try {
+        await email(env, formatMailbox(config.owner.reminderFromName, config.fromEmail),
+          formatMailbox(config.owner.toName, config.owner.toEmail),
+          config.copy.ownerReminderSubject,
+          renderDeadlineCopy(config.copy.ownerReminderText,
+            timing.releaseAfterHours - timing.reminderAfterHours),
+          `reminder/${row.cycle_id}`);
+        await env.DB.prepare('UPDATE switch_state SET reminder_email_sent_at = ? WHERE id = 1 AND cycle_id = ? AND reminder_email_sent_at IS NULL')
+          .bind(now, row.cycle_id).run();
+      } catch (error) { failures.push(error); }
+    }
+    if (actions.reminder) {
+      try {
+        await telegram(env, config,
+          renderDeadlineCopy(config.copy.telegramReminder,
+            timing.releaseAfterHours - timing.reminderAfterHours), true);
+        await env.DB.prepare('UPDATE switch_state SET reminder_sent_at = ? WHERE id = 1 AND cycle_id = ? AND reminder_sent_at IS NULL')
+          .bind(now, row.cycle_id).run();
+      } catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw new Error(`Reminder delivery failed: ${failures.map(String).join('; ')}`);
+  }
+  if (env.HEALTHCHECK_PING_URL) {
+    const ping = await fetch(env.HEALTHCHECK_PING_URL, { signal: AbortSignal.timeout(10000) });
+    if (!ping.ok) throw new Error(`Healthcheck ping failed: ${ping.status}`);
+  }
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifyResend(request: Request, body: string, secret: string): Promise<boolean> {
+  const id = request.headers.get('svix-id');
+  const timestamp = request.headers.get('svix-timestamp');
+  const signature = request.headers.get('svix-signature');
+  if (!id || !timestamp || !signature || Math.abs(epoch() - Number(timestamp)) > 300) return false;
+  try {
+    const rawKey = Uint8Array.from(atob(secret.replace(/^whsec_/, '')), c => c.charCodeAt(0));
+    const key = await crypto.subtle.importKey('raw', rawKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    const signed = new TextEncoder().encode(`${id}.${timestamp}.${body}`);
+    for (const candidate of signature.split(' ')) {
+      if (!candidate.startsWith('v1,')) continue;
+      const bytes = Uint8Array.from(atob(candidate.slice(3)), c => c.charCodeAt(0));
+      if (await crypto.subtle.verify('HMAC', key, bytes, signed)) return true;
+    }
+  } catch { return false; }
+  return false;
+}
+
+async function telegramWebhook(request: Request, env: Env, config: ReleaseConfig): Promise<Response> {
+  if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== env.TELEGRAM_WEBHOOK_SECRET) return json({ error: 'Unauthorized' }, 401);
+  const update = await request.json() as {
+    update_id: number;
+    message?: { from?: { id: number }; chat?: { id: number }; text?: string };
+    callback_query?: { id: string; from: { id: number }; data?: string };
+  };
+  if (!Number.isSafeInteger(update.update_id)) return json({ error: 'Invalid update' }, 400);
+  const owner = String(update.message?.from?.id ?? update.callback_query?.from?.id ?? '') === config.owner.telegramId;
+  const privateChat = update.callback_query ? true : String(update.message?.chat?.id ?? '') === config.owner.telegramId;
+  if (!owner || !privateChat) return json({ ok: true });
+  const now = epoch();
+  const inserted = await env.DB.prepare("INSERT OR IGNORE INTO telegram_updates (update_id, received_at, status, lease_until) VALUES (?, ?, 'processing', ?)")
+    .bind(update.update_id, now, now + 60).run();
+  if (inserted.meta.changes !== 1) {
+    const existing = await env.DB.prepare('SELECT status, lease_until FROM telegram_updates WHERE update_id = ?')
+      .bind(update.update_id).first<{ status: string; lease_until: number }>();
+    if (existing?.status === 'completed') return json({ ok: true });
+    if (existing && existing.lease_until > now) return json({ error: 'Still processing' }, 503);
+    const claimed = await env.DB.prepare("UPDATE telegram_updates SET lease_until = ? WHERE update_id = ? AND status = 'processing' AND lease_until <= ?")
+      .bind(now + 60, update.update_id, now).run();
+    if (claimed.meta.changes !== 1) return json({ error: 'Still processing' }, 503);
+  }
+  const parts = update.message?.text?.trim().split(/\s+/) ?? [];
+  const command = update.callback_query?.data === 'checkin' ? '/checkin' : parts[0];
+  let reply = 'Commands:\n/checkin\n/status\n/arm\n/testrelease\n/retry ID [new-email]';
+  if (command === '/checkin') {
+    const accepted = await checkin(env, epoch(), config);
+    reply = accepted
+      ? `Check-in confirmed. Next prompt is due in ${config.schedule.promptAfterHours} hours.`
+      : 'Switch is not armed. Check-in was not recorded.';
+  } else if (command === '/status') {
+    const current = await state(env);
+    const problems = await env.DB.prepare("SELECT COUNT(*) AS count FROM outbox WHERE status IN ('retry', 'failed', 'uncertain', 'bounced')")
+      .first<{ count: number }>();
+    const lines = [`Status: ${current.status[0].toUpperCase()}${current.status.slice(1)}`];
+    if (current.status === 'armed' && current.last_checkin_at !== null) {
+      lines.push(`Last check-in: ${formatDisplayTime(current.last_checkin_at, config)}`);
+      lines.push(`Next prompt: ${formatDisplayDate(nextCheckinAt(current.last_checkin_at, timingFor(current)), config)}`);
+    }
+    lines.push(`Delivery jobs needing attention: ${problems?.count ?? 0}`);
+    reply = lines.join('\n');
+  } else if (command === '/arm') {
+    reply = await arm(env, epoch(), config);
+  } else if (command === '/retry') {
+    reply = await repairJob(env, Number(parts[1]), parts[2], epoch());
+  } else if (command === '/testrelease') {
+    validateConfiguration(env, config);
+    for (const [index, delivery] of releaseDeliveries(config).entries()) {
+      await email(env, delivery.sender, formatMailbox(delivery.toName, delivery.recipient),
+        config.copy.testSubject,
+        `${config.copy.testNotice}\n\n${delivery.payload}\n\n${config.copy.testConfirmation}`,
+        `test/${update.update_id}/${index}`);
+    }
+    reply = 'Test emails accepted by Resend. Ask each recipient to confirm receipt.';
+  }
+  await env.DB.prepare("UPDATE telegram_updates SET status = 'completed' WHERE update_id = ?")
+    .bind(update.update_id).run();
+  if (update.callback_query) await answerCallback(env, update.callback_query.id, reply);
+  else await telegram(env, config, reply);
+  return json({ ok: true });
+}
+
+async function resendWebhook(request: Request, env: Env, config: ReleaseConfig): Promise<Response> {
+  const body = await request.text();
+  if (!await verifyResend(request, body, env.RESEND_WEBHOOK_SECRET)) return json({ error: 'Unauthorized' }, 401);
+  const event = JSON.parse(body) as { type: string; data?: { email_id?: string; to?: string[] } };
+  if (!event.data?.email_id || !event.data.to?.[0]) return json({ ok: true });
+  const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO email_events
+    (event_id, email_id, kind, recipient, received_at) VALUES (?, ?, ?, ?, ?)`)
+    .bind(request.headers.get('svix-id'), event.data.email_id, event.type, event.data.to[0], epoch()).run();
+  if (inserted.meta.changes === 1) {
+    await reconcileEvents(env, event.data.email_id);
+    if (['email.bounced', 'email.failed', 'email.suppressed'].includes(event.type)) {
+      await telegram(env, config, `Email delivery failed for ${event.data.to[0]}. Check Resend and the switch outbox.`);
+    }
+  }
+  return json({ ok: true });
+}
+
+export function createWorker(config: ReleaseConfig) {
+  return {
+    async fetch(request: Request, env: Env): Promise<Response> {
+      const path = new URL(request.url).pathname;
+      try {
+        if (path === '/telegram/webhook' && request.method === 'POST') return telegramWebhook(request, env, config);
+        if (path === '/resend/webhook' && request.method === 'POST') return resendWebhook(request, env, config);
+        if (path === '/check-in' && request.method === 'GET') return page('Enter your recovery token to confirm a check-in.');
+        if (path === '/check-in' && request.method === 'POST') {
+          const form = await request.formData();
+          const token = form.get('token');
+          const valid = typeof token === 'string' && await sha256Hex(token) === env.RECOVERY_TOKEN_SHA256?.toLowerCase();
+          if (!valid) return page('Invalid token. Check-in was not recorded.');
+          const accepted = await checkin(env, epoch(), config);
+          return page(accepted
+            ? `Check-in confirmed. Your next prompt is due in ${config.schedule.promptAfterHours} hours.`
+            : 'Switch is not armed. Check-in was not recorded.');
+        }
+        if (path === '/health' && request.method === 'GET') {
+          await state(env);
+          return json({ ok: true });
+        }
+        return json({ error: 'Not found' }, 404);
+      } catch (error) {
+        console.error(error);
+        return json({ error: 'Internal error' }, 500);
+      }
+    },
+    async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+      await tick(env, epoch(), config);
+    },
+  };
+}
+
+export { tick, checkin, arm, verifyResend, formatDisplayTime };

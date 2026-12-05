@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.dev.vars*
+.env*
+coverage/
+*.log
+config/release.yaml*
+src/release-config.generated.ts
+wrangler.jsonc*

@@ -1,0 +1,21 @@
+{
+  "name": "dead-mans-switch",
+  "main": "src/entry.ts",
+  "build": {
+    "command": "node scripts/build-release-config.mjs"
+  },
+  "compatibility_date": "2026-11-29",
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "dead-mans-switch",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}
