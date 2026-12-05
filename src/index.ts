@@ -363,6 +363,19 @@ async function ingestLocation(request: Request, env: Env): Promise<Response> {
   return json({ result: 'ok' });
 }
 
+function locationPage(row: StateRow, title = 'Last known whereabouts'): Response {
+  const heading = `<title>${title}</title><h1>${title}</h1>`;
+  if (row.location_lat === null || row.location_lon === null || row.location_fix_at_ms === null) {
+    return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="60">${heading}<p>No location has been received yet. Refresh this page later.</p></html>`);
+  }
+  const age = Math.max(0, Math.floor((Date.now() - row.location_fix_at_ms) / 60000));
+  const ageText = age < 60 ? `${age} minutes` : `${Math.floor(age / 60)} hours`;
+  const lat = row.location_lat;
+  const lon = row.location_lon;
+  const map = `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`;
+  return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><style>body{font:1.1rem system-ui;max-width:36rem;margin:3rem auto;padding:1rem}p{line-height:1.5}</style>${heading}<p>Last fix: ${new Date(row.location_fix_at_ms).toISOString()} (${ageText} ago).</p><p>Coordinates: ${lat}, ${lon}</p><p>Accuracy: ${row.location_accuracy === null ? 'unknown' : `within ${row.location_accuracy} meters`}</p><p>Received: ${row.location_received_at_ms === null ? 'unknown' : new Date(row.location_received_at_ms).toISOString()}</p><p><a href="${map}" rel="noreferrer noopener">Open in OpenStreetMap</a></p><p>This is the phone's last reported location. It may be out of date.</p></html>`);
+}
+
 async function whereabouts(request: Request, env: Env): Promise<Response> {
   const match = /^\/whereabouts\/([0-9a-f-]{36})\/([0-9a-f]{64})$/i.exec(new URL(request.url).pathname);
   if (!match || !env.LOCATION_SHARE_SECRET) return json({ error: 'Not found' }, 404);
@@ -374,15 +387,37 @@ async function whereabouts(request: Request, env: Env): Promise<Response> {
   }
   const expected = await locationSignature(env.LOCATION_SHARE_SECRET, match[1]);
   if (expected !== match[2].toLowerCase()) return json({ error: 'Not found' }, 404);
-  if (row.location_lat === null || row.location_lon === null || row.location_fix_at_ms === null) {
-    return html('<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="60"><title>Last known whereabouts</title><h1>Last known whereabouts</h1><p>No location has been received yet. Refresh this page later.</p></html>');
+  return locationPage(row);
+}
+
+function previewForm(message = 'This is a test. No release occurred. Enter your recovery token to view your latest location.'): Response {
+  return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Location preview</title><h1>Location preview</h1><p>${message}</p><form method="post" action="/whereabouts/preview"><label>Recovery token<input name="token" type="password" required autocomplete="off"></label><button type="submit">View location</button></form></html>`);
+}
+
+async function previewLocation(request: Request, env: Env): Promise<Response> {
+  const path = new URL(request.url).pathname;
+  if (path === '/whereabouts/preview' && request.method === 'GET') return previewForm();
+  if (path === '/whereabouts/preview' && request.method === 'POST') {
+    const form = await request.formData();
+    const token = form.get('token');
+    if (typeof token !== 'string' || await sha256Hex(token) !== env.RECOVERY_TOKEN_SHA256?.toLowerCase()) {
+      return previewForm('Invalid recovery token. No location was shown.');
+    }
+    if (!env.LOCATION_SHARE_SECRET) return previewForm('Location preview is not configured.');
+    const expires = epoch() + 900;
+    const signature = await locationSignature(env.LOCATION_SHARE_SECRET, `preview:${expires}`);
+    return new Response(null, { status: 303, headers: {
+      Location: `/whereabouts/preview/${expires}/${signature}`,
+      'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+    } });
   }
-  const age = Math.max(0, Math.floor((Date.now() - row.location_fix_at_ms) / 60000));
-  const ageText = age < 60 ? `${age} minutes` : `${Math.floor(age / 60)} hours`;
-  const lat = row.location_lat;
-  const lon = row.location_lon;
-  const map = `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`;
-  return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>Last known whereabouts</title><style>body{font:1.1rem system-ui;max-width:36rem;margin:3rem auto;padding:1rem}p{line-height:1.5}</style><h1>Last known whereabouts</h1><p>Last fix: ${new Date(row.location_fix_at_ms).toISOString()} (${ageText} ago).</p><p>Coordinates: ${lat}, ${lon}</p><p>Accuracy: ${row.location_accuracy === null ? 'unknown' : `within ${row.location_accuracy} meters`}</p><p>Received: ${row.location_received_at_ms === null ? 'unknown' : new Date(row.location_received_at_ms).toISOString()}</p><p><a href="${map}" rel="noreferrer noopener">Open in OpenStreetMap</a></p><p>This is the phone's last reported location. It may be out of date.</p></html>`);
+  const match = /^\/whereabouts\/preview\/([0-9]{10})\/([0-9a-f]{64})$/i.exec(path);
+  if (!match || request.method !== 'GET' || !env.LOCATION_SHARE_SECRET) return json({ error: 'Not found' }, 404);
+  const expires = Number(match[1]);
+  if (expires <= epoch() || expires > epoch() + 900) return json({ error: 'Not found' }, 404);
+  const expected = await locationSignature(env.LOCATION_SHARE_SECRET, `preview:${expires}`);
+  if (match[2].toLowerCase() !== expected) return json({ error: 'Not found' }, 404);
+  return locationPage(await state(env), 'Location preview');
 }
 
 async function verifyResend(request: Request, body: string, secret: string): Promise<boolean> {
@@ -458,7 +493,8 @@ async function telegramWebhook(request: Request, env: Env, config: ReleaseConfig
       .bind(epoch()).run();
     reply = revoked.meta.changes === 1 ? 'Location link revoked.' : 'No active location link to revoke.';
   } else if (command === '/testrelease') {
-    validateConfiguration(env, config);
+    // The preview link does not sign or ingest location data.
+    validateConfiguration(env, config, false);
     const preview = config.locationBaseUrl ? `${config.locationBaseUrl}/whereabouts/preview` : undefined;
     for (const [index, delivery] of releaseDeliveries(config, preview).entries()) {
       await email(env, delivery.sender, formatMailbox(delivery.toName, delivery.recipient),
@@ -498,9 +534,7 @@ export function createWorker(config: ReleaseConfig) {
       const path = new URL(request.url).pathname;
       try {
         if (path === '/location/ingest' && request.method === 'POST') return ingestLocation(request, env);
-        if (path === '/whereabouts/preview' && request.method === 'GET') {
-          return html('<!doctype html><html lang="en"><meta charset="utf-8"><title>Location link test</title><h1>Location link test</h1><p>This is a test. No release occurred and no location is shown.</p></html>');
-        }
+        if (path.startsWith('/whereabouts/preview')) return previewLocation(request, env);
         if (path.startsWith('/whereabouts/') && request.method === 'GET') return whereabouts(request, env);
         if (path === '/telegram/webhook' && request.method === 'POST') return telegramWebhook(request, env, config);
         if (path === '/resend/webhook' && request.method === 'POST') return resendWebhook(request, env, config);

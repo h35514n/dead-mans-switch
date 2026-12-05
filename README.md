@@ -157,9 +157,12 @@ location fix time without coordinates.
 Each release cycle gets a new signed URL for recipients with
 `location_link: true`. It shows the latest fix for seven days after release.
 Rearming or sending `/revokelocation` stops access sooner. A test email uses a
-preview URL that never shows a location. The live page refreshes every 60
-seconds. It loads no map assets. Opening its OpenStreetMap link shares the
-coordinates with OpenStreetMap.
+preview URL that shows no location until you enter the recovery token. After
+authentication, the preview shows the actual latest fix for 15 minutes, even
+while the switch is armed or unarmed. Open
+`https://...workers.dev/whereabouts/preview` to test it directly. The live page
+refreshes every 60 seconds. It loads no map assets. Opening its OpenStreetMap
+link shares the coordinates with OpenStreetMap.
 
 In Telegram, set the bot webhook to
 `https://...workers.dev/telegram/webhook` with the same secret in the Bot API
@@ -178,8 +181,8 @@ The `GET /health` endpoint checks that the Worker can read D1.
    subject, body, and any link. Check the raw `To` header and spam folder.
 3. If you configured a link, open it in a private browser window. Confirm that
    recipients can access it and that it will remain available. A location test
-   link opens a preview without coordinates. Confirm that `/status` reports a
-   recent fix after Overland uploads.
+   link opens a preview without coordinates. Enter your recovery token to view
+   the real fix. Confirm that its time matches `/status` after Overland uploads.
 4. Open `https://...workers.dev/check-in` in a browser. Enter the recovery
    token. While unarmed, the page must say no check-in was recorded.
 5. Check that the Healthchecks.io monitor receives pings. Test its alert path

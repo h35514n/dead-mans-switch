@@ -179,6 +179,52 @@ test('/testrelease sends each recipient their own content without releasing', as
   } finally { f.restore(); }
 });
 
+test('/testrelease uses a safe preview when location secrets are not set', async () => {
+  const f = fixture();
+  try {
+    f.env.LOCATION_SHARE_SECRET = undefined;
+    f.env.LOCATION_INGEST_TOKEN = undefined;
+    assert.equal(await sendCommand(f, '/testrelease', 108),
+      'Test emails accepted by Resend. Ask each recipient to confirm receipt.');
+    const locationEmail = f.sent.find(x => x.url.includes('resend.com') && sentTo(x, 'two@example.com'));
+    assert.match(String(locationEmail?.body?.text), /whereabouts\/preview/);
+    assert.equal(f.db.prepare('SELECT status FROM telegram_updates WHERE update_id = 108').get()?.status, 'completed');
+  } finally { f.restore(); }
+});
+
+test('recovery token opens a short-lived view of the latest location before release', async () => {
+  const f = fixture();
+  try {
+    const token = 'preview-recovery-token';
+    f.env.RECOVERY_TOKEN_SHA256 = createHash('sha256').update(token).digest('hex');
+    const now = Date.now() - 60000;
+    await uploadLocation(f, [overlandPoint(-70, 40, now)]);
+    const formUrl = 'https://switch.example.com/whereabouts/preview';
+    const landing = await f.worker.fetch(new Request(formUrl), f.env);
+    assert.equal(landing.status, 200);
+    assert.doesNotMatch(await landing.text(), /40, -70/);
+    const invalid = await f.worker.fetch(new Request(formUrl, {
+      method: 'POST', body: new URLSearchParams({ token: 'wrong' }),
+    }), f.env);
+    assert.doesNotMatch(await invalid.text(), /40, -70/);
+    const authenticated = await f.worker.fetch(new Request(formUrl, {
+      method: 'POST', body: new URLSearchParams({ token }),
+    }), f.env);
+    assert.equal(authenticated.status, 303);
+    const link = new URL(String(authenticated.headers.get('Location')), formUrl).toString();
+    const first = await f.worker.fetch(new Request(link), f.env);
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get('Cache-Control'), 'no-store');
+    assert.match(await first.text(), /40, -70/);
+    await uploadLocation(f, [overlandPoint(-71, 41, now + 1000)]);
+    assert.match(await (await f.worker.fetch(new Request(link), f.env)).text(), /41, -71/);
+    const expired = Math.floor(Date.now() / 1000) - 1;
+    const signature = createHmac('sha256', 's'.repeat(64))
+      .update(`whereabouts:preview:${expired}`).digest('hex');
+    assert.equal((await f.worker.fetch(new Request(`${formUrl}/${expired}/${signature}`), f.env)).status, 404);
+  } finally { f.restore(); }
+});
+
 test('named email settings appear in the To and From headers', async () => {
   const f = fixture();
   try {

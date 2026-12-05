@@ -240,7 +240,7 @@ export function releaseDeliveries(config: ReleaseConfig, locationUrl?: string): 
   });
 }
 
-export function validateConfiguration(env: Env, config: ReleaseConfig): void {
+export function validateConfiguration(env: Env, config: ReleaseConfig, requireLocationSecrets = true): void {
   if (!config.recipients.length) throw new Error('Configuration needs at least one recipient');
   for (const key of ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET',
     'RESEND_API_KEY', 'RESEND_WEBHOOK_SECRET', 'RECOVERY_TOKEN_SHA256',
@@ -249,7 +249,7 @@ export function validateConfiguration(env: Env, config: ReleaseConfig): void {
   }
   if (!/^https:\/\//.test(env.HEALTHCHECK_PING_URL)) throw new Error('Heartbeat URL must use HTTPS');
   if (!/^[a-f0-9]{64}$/i.test(env.RECOVERY_TOKEN_SHA256)) throw new Error('Recovery token hash must be SHA-256 hex');
-  if (config.recipients.some(entry => entry.locationLink)) {
+  if (requireLocationSecrets && config.recipients.some(entry => entry.locationLink)) {
     if (!env.LOCATION_INGEST_TOKEN || env.LOCATION_INGEST_TOKEN.length < 32) {
       throw new Error('LOCATION_INGEST_TOKEN must contain at least 32 characters');
     }
