@@ -52,6 +52,7 @@ copy:
   test_confirmation: "Please confirm you received this email."
 
 # Each release email has its own sender, recipient, subject, and body.
+# Bodies support Markdown (rendered to HTML with a plain-text fallback).
 # Changes take effect when release starts.
 recipient_emails:
   - from_name: "Sender One"
@@ -59,16 +60,13 @@ recipient_emails:
     to_email: "one@example.com"
     subject: "Important instructions"
     body: |-
-      Read the first set of instructions.
-    link_label: "Archive:"
-    # Optional HTTPS link added after the body. Omit this field if unused.
-    # Remove link_url before enabling a generated location link.
-    link_url: "https://dropbox.com/archive"
+      Read the first set of instructions in the [archive](https://dropbox.com/archive).
   - from_name: "Sender Two"
     to_name: "Recipient Two"
     to_email: "two@example.com"
     subject: "Instructions for recipient two"
     body: |-
-      Read the second set of instructions.
+      Please check in on Recipient Two.
+      You can see some instructions [here](https://instructions.com).
     link_label: "Last known whereabouts:"
     location_link: true

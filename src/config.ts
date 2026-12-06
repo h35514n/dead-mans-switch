@@ -1,3 +1,4 @@
+import { validateEmailMarkdown } from './markdown.ts';
 import type { Timing } from './policy.ts';
 
 export interface Env {
@@ -18,7 +19,6 @@ export interface ReleaseRecipient {
   toEmail: string;
   releaseSubject: string;
   message: string;
-  linkUrl?: string;
   locationLink?: boolean;
   linkLabel?: string;
 }
@@ -122,7 +122,7 @@ export function renderDeadlineCopy(template: string, hoursUntilRelease: number):
   return template.replaceAll('{{hours_until_release}}', String(hoursUntilRelease));
 }
 
-function linkUrl(value: unknown, setting: string): string {
+function httpsUrl(value: unknown, setting: string): string {
   const input = requiredString(value, setting);
   let url: URL;
   try { url = new URL(input); }
@@ -187,23 +187,24 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
   const recipients = root.recipient_emails.map((entry, index): ReleaseRecipient => {
     const setting = `recipient_emails[${index}]`;
     const item = object(entry, setting);
-    exactKeys(item, ['from_name', 'to_name', 'to_email', 'subject', 'body', 'link_url', 'location_link', 'link_label'], setting);
+    exactKeys(item, ['from_name', 'to_name', 'to_email', 'subject', 'body', 'location_link', 'link_label'], setting);
     if (item.location_link !== undefined && typeof item.location_link !== 'boolean') {
       throw new Error(`${setting}.location_link must be true or false`);
     }
-    if (item.location_link === true && item.link_url !== undefined) {
-      throw new Error(`${setting} cannot set both location_link and link_url`);
+    if (item.location_link === true && item.link_label === undefined) {
+      throw new Error(`${setting}.link_label is required when location_link is true`);
     }
-    if ((item.location_link === true || item.link_url !== undefined) && item.link_label === undefined) {
-      throw new Error(`${setting}.link_label is required when a link is set`);
+    if (item.location_link !== true && item.link_label !== undefined) {
+      throw new Error(`${setting}.link_label is only allowed when location_link is true`);
     }
+    const message = requiredString(item.body, `${setting}.body`);
+    validateEmailMarkdown(message, `${setting}.body`);
     return {
       fromName: headerName(item.from_name, `${setting}.from_name`),
       toName: headerName(item.to_name, `${setting}.to_name`),
       toEmail: emailAddress(item.to_email, `${setting}.to_email`),
       releaseSubject: copyField(item.subject, `${setting}.subject`),
-      message: requiredString(item.body, `${setting}.body`),
-      linkUrl: item.link_url === undefined ? undefined : linkUrl(item.link_url, `${setting}.link_url`),
+      message,
       locationLink: item.location_link === true,
       linkLabel: item.link_label === undefined ? undefined : copyField(item.link_label, `${setting}.link_label`),
     };
@@ -212,7 +213,7 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
     throw new Error('Recipient addresses must be unique');
   }
   const locationBaseUrl = root.location_base_url === undefined ? undefined
-    : linkUrl(root.location_base_url, 'location_base_url').replace(/\/$/, '');
+    : httpsUrl(root.location_base_url, 'location_base_url').replace(/\/$/, '');
   if (locationBaseUrl) {
     const url = new URL(locationBaseUrl);
     if (url.pathname !== '/' || url.search || url.hash) {
@@ -229,14 +230,14 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
 export function releaseDeliveries(config: ReleaseConfig, locationUrl?: string): ReleaseDelivery[] {
   return config.recipients.map(entry => {
     if (entry.locationLink && !locationUrl) throw new Error('Location URL is missing');
-    if ((entry.linkUrl || entry.locationLink) && !entry.linkLabel) throw new Error('Link label is missing');
+    if (entry.locationLink && !entry.linkLabel) throw new Error('Link label is missing');
     return {
       recipient: entry.toEmail,
       toName: entry.toName,
       sender: formatMailbox(entry.fromName, config.fromEmail),
       subject: entry.releaseSubject,
-      payload: entry.linkUrl || (entry.locationLink && locationUrl)
-        ? `${entry.message}\n\n${entry.linkLabel} ${entry.linkUrl ?? locationUrl}`
+      payload: entry.locationLink && locationUrl
+        ? `${entry.message}\n\n${entry.linkLabel} ${locationUrl}`
         : entry.message,
     };
   });

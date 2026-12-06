@@ -1,5 +1,6 @@
 import { emailAddress, formatMailbox, releaseDeliveries, renderDeadlineCopy, validateConfiguration } from './config.ts';
 import type { Env, ReleaseConfig, ReleaseDelivery } from './config.ts';
+import { renderEmailMarkdown } from './markdown.ts';
 import { dueActions, LEGACY_TIMING, nextCheckinAt } from './policy.ts';
 import type { SwitchState, Timing } from './policy.ts';
 
@@ -118,11 +119,11 @@ async function answerCallback(env: Env, id: string, text: string): Promise<void>
   });
 }
 
-async function email(env: Env, from: string, to: string, subject: string, text: string, key: string): Promise<string> {
+async function email(env: Env, from: string, to: string, subject: string, text: string, key: string, htmlBody?: string): Promise<string> {
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': key },
-    body: JSON.stringify({ from, to: [to], subject, text }),
+    body: JSON.stringify({ from, to: [to], subject, text, ...(htmlBody ? { html: htmlBody } : {}) }),
     signal: AbortSignal.timeout(10000),
   });
   if (!response.ok) throw new Error(`Resend ${response.status}: ${(await response.text()).slice(0, 200)}`);
@@ -228,9 +229,10 @@ async function processOutbox(env: Env, now: number, config: ReleaseConfig): Prom
       continue;
     }
     try {
+      const rendered = renderEmailMarkdown(job.payload);
       const id = await email(env, job.sender ?? config.fromEmail,
         formatMailbox(job.to_name, job.recipient), job.subject ?? legacyReleaseSubject,
-        job.payload, job.idempotency_key);
+        rendered.text, job.idempotency_key, rendered.html);
       await env.DB.prepare("UPDATE outbox SET status = 'accepted', email_id = ?, lease_until = NULL WHERE id = ?")
         .bind(id, job.id).run();
       await reconcileEvents(env, id);
@@ -601,10 +603,12 @@ async function telegramWebhook(request: Request, env: Env, config: ReleaseConfig
     validateConfiguration(env, config, false);
     const preview = config.locationBaseUrl ? `${config.locationBaseUrl}/whereabouts/preview` : undefined;
     for (const [index, delivery] of releaseDeliveries(config, preview).entries()) {
+      const rendered = renderEmailMarkdown(`${config.copy.testNotice}\n\n${delivery.payload}\n\n${config.copy.testConfirmation}`);
       await email(env, delivery.sender, formatMailbox(delivery.toName, delivery.recipient),
         config.copy.testSubject,
-        `${config.copy.testNotice}\n\n${delivery.payload}\n\n${config.copy.testConfirmation}`,
-        `test/${update.update_id}/${index}`);
+        rendered.text,
+        `test/${update.update_id}/${index}`,
+        rendered.html);
     }
     reply = 'Test emails accepted by Resend. Ask each recipient to confirm receipt.';
   }

@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { parse as parseYaml } from 'yaml';
 import { arm, checkin, createWorker, formatDisplayTime, tick } from '../src/index.ts';
+import { renderEmailMarkdown } from '../src/markdown.ts';
 import { dueActions, LEGACY_TIMING } from '../src/policy.ts';
 import type { Env } from '../src/config.ts';
 import { parseReleaseConfig, releaseDeliveries, validateConfiguration } from '../src/config.ts';
@@ -172,8 +173,7 @@ test('fallback help lists each command on its own line', async () => {
 test('/testrelease sends each recipient their own content without releasing', async () => {
   const f = fixture();
   try {
-    f.config.recipients[0].message = 'First line.\nSecond line.';
-    f.config.recipients[0].linkUrl = 'https://example.com/new-archive';
+    f.config.recipients[0].message = 'First line.\nSee [new archive](https://example.com/new-archive).';
     assert.equal(await sendCommand(f, '/testrelease', 104),
       'Test emails accepted by Resend. Ask each recipient to confirm receipt.');
     const emails = f.sent.filter(x => x.url.includes('resend.com'));
@@ -186,8 +186,14 @@ test('/testrelease sends each recipient their own content without releasing', as
       assert.equal(message.body?.subject, 'Dead man’s switch delivery test');
       assert.equal(message.body?.text,
         index === 0
-          ? '[This is a test. No release has occurred.]\n\nFirst line.\nSecond line.\n\nArchive: https://example.com/new-archive\n\nPlease confirm you received this email.'
+          ? '[This is a test. No release has occurred.]\n\nFirst line.\nSee new archive (https://example.com/new-archive).\n\nPlease confirm you received this email.'
           : '[This is a test. No release has occurred.]\n\nRead the second archive.\n\nLast known whereabouts: https://example.com/whereabouts/preview\n\nPlease confirm you received this email.');
+      const html = String(message.body?.html);
+      if (index === 0) {
+        assert.match(html, /First line\.<br>See <a href="https:\/\/example\.com\/new-archive" rel="noreferrer noopener">new archive<\/a>\./);
+      } else {
+        assert.match(html, /Last known whereabouts: <a href="https:\/\/example\.com\/whereabouts\/preview" rel="noreferrer noopener">https:\/\/example\.com\/whereabouts\/preview<\/a>/);
+      }
     }
     assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'unarmed');
     assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 0);
@@ -253,7 +259,7 @@ test('named email settings appear in the To and From headers', async () => {
     f.config.owner.reminderFromName = 'Sender';
     f.config.recipients = [{ fromName: 'Custom Sender', toName: 'Recipient',
       toEmail: 'recipient@example.com', releaseSubject: 'Recipient instructions',
-      message: 'Read the archive.', linkUrl: 'https://example.com/archive', linkLabel: 'Archive:' }];
+      message: 'Read the [archive](https://example.com/archive).' }];
     validateConfiguration(f.env, f.config);
     assert.deepEqual(releaseDeliveries(f.config).map(x => x.recipient), ['recipient@example.com']);
     await sendCommand(f, '/testrelease', 105);
@@ -280,13 +286,19 @@ test('release configuration rejects duplicate and invalid addresses', () => {
   assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, to_email: 'Recipient <not-an-address>' }] }), /bare email address/);
 });
 
-test('YAML release configuration accepts multiline bodies and rejects bad fields', () => {
+test('YAML release configuration accepts multiline markdown bodies and rejects bad fields', () => {
   const example = parseReleaseConfig(exampleYaml);
   assert.deepEqual(example.recipients.map(x => x.toEmail), ['one@example.com', 'two@example.com']);
   const base = structuredClone(exampleYaml);
-  const entry = { ...base.recipient_emails[0], body: 'First line.\nSecond line.' };
-  assert.equal(parseReleaseConfig({ ...base, recipient_emails: [entry] }).recipients[0].message, 'First line.\nSecond line.');
+  const entry = { ...base.recipient_emails[0], body: 'First line.\nSecond line with [link](https://instructions.com).' };
+  assert.equal(parseReleaseConfig({ ...base, recipient_emails: [entry] }).recipients[0].message,
+    'First line.\nSecond line with [link](https://instructions.com).');
+  assert.equal(parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, body: 'Email [us](mailto:help@example.com).' }] })
+    .recipients[0].message, 'Email [us](mailto:help@example.com).');
   assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, body: '' }] }), /body is required/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, body: 'Bad [link](javascript:alert(1)).' }] }), /unsupported link URL/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, body: 'Relative [link](instructions.com).' }] }), /unsupported link URL/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, body: 'Bad ![img](data:text/plain,hi).' }] }), /unsupported image URL/);
   assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, subject: '' }] }), /subject is required/);
   assert.throws(() => parseReleaseConfig({ ...base, copy: { ...base.copy, release_subject: 'Old setting' } }), /unknown field/);
   assert.throws(() => parseReleaseConfig({ ...base, recipients: [entry] }), /unknown field/);
@@ -294,20 +306,16 @@ test('YAML release configuration accepts multiline bodies and rejects bad fields
   assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, to_name: 'Last, First' }] }), /invalid characters/);
   assert.equal(parseReleaseConfig({ ...base, owner: { ...base.owner, telegram_id: 123 } }).owner.telegramId, '123');
   assert.throws(() => parseReleaseConfig({ ...base, owner: { ...base.owner, telegram_id: 0 } }), /positive numeric ID/);
-  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_url: 'http://example.com' }] }), /HTTPS URL/);
-  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_url: 'https://user:pass@example.com' }] }), /HTTPS URL/);
-  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_url: null }] }), /required/);
-  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_ur1: entry.link_url }] }), /unknown field/);
-  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_label: undefined }] }), /link_label is required/);
-  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_label: '' }] }), /link_label is required/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_url: 'https://example.com' }] }), /unknown field/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, link_label: 'Archive:' }] }), /only allowed when location_link is true/);
   assert.throws(() => parseReleaseConfig({ ...base, copy: { ...base.copy, link_label: 'Shared:' } }), /unknown field/);
-  const locationEntry = { ...entry, link_url: undefined, location_link: true };
+  const locationEntry = { ...entry, location_link: true, link_label: 'Last known whereabouts:' };
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, location_link: true }] }), /link_label is required/);
+  assert.throws(() => parseReleaseConfig({ ...base, recipient_emails: [{ ...entry, location_link: true, link_label: '' }] }), /link_label is required/);
   assert.throws(() => parseReleaseConfig({ ...base, location_base_url: undefined,
     recipient_emails: [locationEntry] }), /location_base_url is required/);
   assert.throws(() => parseReleaseConfig({ ...base, location_base_url: 'https://switch.example.com/path',
     recipient_emails: [locationEntry] }), /HTTPS origin/);
-  assert.throws(() => parseReleaseConfig({ ...base, location_base_url: 'https://switch.example.com',
-    recipient_emails: [{ ...entry, location_link: true }] }), /cannot set both/);
   assert.equal(parseReleaseConfig({ ...base, location_base_url: 'https://switch.example.com',
     recipient_emails: [locationEntry] }).recipients[0].locationLink, true);
   assert.deepEqual(example.schedule, { promptAfterHours: 48, reminderAfterHours: 60, releaseAfterHours: 72 });
@@ -317,18 +325,18 @@ test('YAML release configuration accepts multiline bodies and rejects bad fields
   assert.throws(() => parseYaml('recipient_emails: []\nrecipient_emails: []\n', { uniqueKeys: true }), /unique/);
 });
 
-test('an omitted link URL sends only the recipient body', async () => {
+test('an omitted location link sends only the recipient body', async () => {
   const base = structuredClone(exampleYaml);
-  const { link_url: _link, ...recipient } = base.recipient_emails[0];
+  const recipient = base.recipient_emails[0];
   const config = parseReleaseConfig({ ...base, recipient_emails: [recipient] });
   assert.equal(releaseDeliveries(config)[0].payload, recipient.body);
   const f = fixture();
   try {
-    f.config.recipients[0].linkUrl = undefined;
     await sendCommand(f, '/testrelease', 107);
     const email = f.sent.find(x => x.url.includes('resend.com') && sentTo(x, 'one@example.com'));
     assert.equal(email?.body?.text,
       '[This is a test. No release has occurred.]\n\nRead the first archive.\n\nPlease confirm you received this email.');
+    assert.match(String(email?.body?.html), /<p>Read the first archive\.<\/p>/);
   } finally { f.restore(); }
 });
 
@@ -377,6 +385,7 @@ test('owner email still sends when Telegram reminder fails', async () => {
 test('late scheduled check releases once to each recipient', async () => {
   const f = fixture();
   try {
+    f.config.recipients[0].message = 'Please check the [archive](https://dropbox.com/archive).';
     await arm(f.env, 100, f.config);
     await Promise.all([tick(f.env, 100 + RELEASE_AFTER + 500, f.config), tick(f.env, 100 + RELEASE_AFTER + 500, f.config)]);
     assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'released');
@@ -387,10 +396,13 @@ test('late scheduled check releases once to each recipient', async () => {
       [['Recipient One <one@example.com>'], 'Sender One <switch@example.com>', 'Important instructions'],
       [['Recipient Two <two@example.com>'], 'Sender Two <switch@example.com>', 'Instructions for recipient two'],
     ]);
-    assert.equal(sends[0].body?.text,
-      `Read the first archive.\n\nArchive: ${f.config.recipients[0].linkUrl}`);
+    assert.equal(sends[0].body?.text, 'Please check the archive (https://dropbox.com/archive).');
+    assert.match(String(sends[0].body?.html),
+      /<p>Please check the <a href="https:\/\/dropbox\.com\/archive" rel="noreferrer noopener">archive<\/a>\.<\/p>/);
     assert.match(String(sends[1].body?.text),
       /^Read the second archive\.\n\nLast known whereabouts: https:\/\/example\.com\/whereabouts\/[0-9a-f-]{36}\/[0-9a-f]{64}$/);
+    assert.match(String(sends[1].body?.html),
+      /<p>Last known whereabouts: <a href="https:\/\/example\.com\/whereabouts\/[0-9a-f-]{36}\/[0-9a-f]{64}" rel="noreferrer noopener">https:\/\/example\.com\/whereabouts\/[0-9a-f-]{36}\/[0-9a-f]{64}<\/a><\/p>/);
     assert.equal(await checkin(f.env, 100 + RELEASE_AFTER + 501, f.config), false);
   } finally { f.restore(); }
 });
@@ -504,8 +516,8 @@ test('stationary identical fixes are throttled on ingest and collapsed on displa
 test('release location link updates, expires, and can be revoked or replaced by a new cycle', async () => {
   const f = fixture();
   try {
-    f.config.recipients[0].linkUrl = undefined;
     f.config.recipients[0].locationLink = true;
+    f.config.recipients[0].linkLabel = 'Last known whereabouts:';
     f.config.locationBaseUrl = 'https://switch.example.com';
     const now = Math.floor(Date.now() / 1000);
     await uploadLocation(f, [overlandPoint(-70, 40, (now - 60) * 1000)]);
@@ -564,16 +576,15 @@ test('release uses the current recipient and content settings', async () => {
     f.config.recipients[0] = {
       fromName: 'Current Sender', toName: 'Current Recipient',
       toEmail: 'current-recipient@example.com', releaseSubject: 'Current instructions',
-      message: 'Current message.',
-      linkUrl: 'https://example.com/current',
-      linkLabel: 'Open:',
+      message: 'Current message with [link](https://example.com/current).',
     };
     await tick(f.env, 100 + RELEASE_AFTER, f.config);
     const send = f.sent.find(x => x.url.includes('resend.com') && sentTo(x, 'current-recipient@example.com'));
     assert.deepEqual(send?.body?.to, ['Current Recipient <current-recipient@example.com>']);
     assert.equal(send?.body?.from, 'Current Sender <current@example.com>');
     assert.equal(send?.body?.subject, 'Current instructions');
-    assert.equal(send?.body?.text, 'Current message.\n\nOpen: https://example.com/current');
+    assert.equal(send?.body?.text, 'Current message with link (https://example.com/current).');
+    assert.match(String(send?.body?.html), /<a href="https:\/\/example\.com\/current" rel="noreferrer noopener">link<\/a>/);
     assert.equal(f.db.prepare('SELECT recipient FROM outbox WHERE id = 1').get()?.recipient,
       'current-recipient@example.com');
   } finally { f.restore(); }
@@ -589,7 +600,6 @@ test('failed send retries with one idempotency key', async () => {
     f.config.recipients[0].toName = 'Changed Recipient';
     f.config.recipients[0].toEmail = 'changed-recipient@example.com';
     f.config.recipients[0].message = 'Changed instructions.';
-    f.config.recipients[0].linkUrl = 'https://example.com/changed';
     f.config.fromEmail = 'changed@example.com';
     f.config.recipients[0].releaseSubject = 'Changed subject';
     f.setFailRecipient('');
@@ -602,6 +612,7 @@ test('failed send retries with one idempotency key', async () => {
     assert.deepEqual(sends[1].body?.to, sends[0].body?.to);
     assert.equal(sends[1].body?.subject, sends[0].body?.subject);
     assert.equal(sends[1].body?.text, sends[0].body?.text);
+    assert.equal(sends[1].body?.html, sends[0].body?.html);
   } finally { f.restore(); }
 });
 
@@ -761,4 +772,31 @@ test('signed Resend delivery events update jobs once', async () => {
     assert.equal(f.db.prepare('SELECT status FROM outbox WHERE email_id = ?').get(emailId)?.status, 'delivered');
     assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM email_events').get()?.n, 1);
   } finally { f.restore(); }
+});
+
+test('renderEmailMarkdown parses formatting, preserves line breaks, escapes raw HTML, and sanitizes links', () => {
+  const rendered = renderEmailMarkdown([
+    'Please check in on Recipient Two.',
+    'You can see some instructions [here](https://instructions.com) with **bold** and `code`.',
+    '',
+    '- First item',
+    '- Second [item](https://example.com/2)',
+    '',
+    'Ignored <script>alert(1)</script> and [unsafe](javascript:alert(1)).',
+  ].join('\n'));
+  assert.match(rendered.html, /^<!doctype html><html lang="en">/);
+  assert.match(rendered.html, /<p>Please check in on Recipient Two\.<br>You can see some instructions <a href="https:\/\/instructions\.com" rel="noreferrer noopener">here<\/a> with <strong>bold<\/strong> and <code>code<\/code>\.<\/p>/);
+  assert.match(rendered.html, /<ul>\n<li>First item<\/li>\n<li>Second <a href="https:\/\/example\.com\/2" rel="noreferrer noopener">item<\/a><\/li>\n<\/ul>/);
+  assert.doesNotMatch(rendered.html, /<script>/);
+  assert.match(rendered.html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(rendered.html, /javascript:/);
+  assert.equal(rendered.text, [
+    'Please check in on Recipient Two.',
+    'You can see some instructions here (https://instructions.com) with bold and code.',
+    '',
+    '- First item',
+    '- Second item (https://example.com/2)',
+    '',
+    'Ignored <script>alert(1)</script> and unsafe.',
+  ].join('\n'));
 });

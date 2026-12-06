@@ -20,11 +20,10 @@ All settings in `config/release.yaml` are non-secret operator configuration (the
   - `to_name`
   - `to_email` (bare email address)
   - `subject`
-  - `body` (use `body: |-` for multiline messages)
-  - Optional link configuration:
-    - Set `link_url` (HTTPS URL) **or** `location_link: true`, never both.
-    - Set `link_label` whenever either `link_url` or `location_link: true` is present.
-    - Omit both link fields to send only `body`, without a link label.
+  - `body` (use `body: |-` for multiline messages; supports Markdown links, lists, emphasis, and preserved line breaks, parsed into HTML with a plain-text fallback; links must use `https:`, `http:`, or `mailto:`)
+  - Optional location link configuration:
+    - Set `location_link: true` and `link_label` to append the signed whereabouts URL after `body`.
+    - Omit both `location_link` and `link_label` when not sharing location.
 
 The Worker sends `to_name <to_email>` to Resend for test, release, and owner reminder emails, and uses bare addresses for recipient matching and job repair. Keep sensitive data like passwords out of messages.
 
