@@ -14,19 +14,17 @@ Follow these steps to provision accounts, initialize D1, set Worker secrets, dep
    npm run tokens
    ```
 
-   Save `RECOVERY_TOKEN` in your password manager—do not store the raw token in Cloudflare or this repository. Only `RECOVERY_TOKEN_SHA256` goes into the Worker secret. Use the generated `TELEGRAM_WEBHOOK_SECRET`, and (if using `location_link: true`) `LOCATION_INGEST_TOKEN` and `LOCATION_SHARE_SECRET`.
+   If `.secrets.env` exists (created by `npm run setup`), `npm run tokens` populates any blank generated keys (`RECOVERY_TOKEN_SHA256`, `TELEGRAM_WEBHOOK_SECRET`, `LOCATION_INGEST_TOKEN`, `LOCATION_SHARE_SECRET`) in place without overwriting existing values. Save `RECOVERY_TOKEN` in your password manager—it is never written to `.secrets.env`, Cloudflare, or Git. Pass `--stdout` to print fresh values without modifying `.secrets.env`.
 
 ## 2. Create private configuration files
 
-Copy the tracked examples and lock down their permissions (both files are ignored by Git):
+Create the untracked local files (`config/release.yaml`, `wrangler.jsonc`, and `.secrets.env`, all ignored by Git with `0600` permissions) from the tracked templates:
 
 ```sh
-cp config/release.example.yaml config/release.yaml
-cp wrangler.example.jsonc wrangler.jsonc
-chmod 600 config/release.yaml wrangler.jsonc
+npm run setup
 ```
 
-Fill in the real values—see [Configuration](configuration.md) for every field. Keep `arming_enabled: false` until the verification checks below pass.
+Existing files are left untouched. Fill in the real values in `config/release.yaml`—see [Configuration](configuration.md) for every field—and keep `arming_enabled: false` until the verification checks below pass.
 
 Set your D1 database ID in `wrangler.jsonc`. Its tracked example defines the D1 binding and 15-minute cron trigger (`*/15 * * * *`).
 
@@ -67,14 +65,14 @@ Record the deployed `https://...workers.dev` URL.
 
 Do not put secrets in `config/release.yaml` or `wrangler.jsonc`. D1 preserves switch state and Wrangler preserves secrets across deployments.
 
-You can upload secrets in a single batch using either a local `.dev.vars` file (ignored by Git) or interactive hidden prompts:
+You can upload secrets in a single batch using either `.secrets.env` (ignored by Git and separate from `.dev.vars`, so `wrangler dev` does not load production secrets) or interactive hidden prompts:
 
-**Option A — From `.dev.vars`:**
+**Option A — From `.secrets.env`:**
 
 ```sh
-cp config/secrets.example.env .dev.vars
-chmod 600 .dev.vars
-# Fill in available secrets (leave RESEND_WEBHOOK_SECRET blank until step 6)
+npm run setup
+npm run tokens
+# Fill in remaining secrets (leave RESEND_WEBHOOK_SECRET blank until step 6)
 npm run set-secrets -- --plan
 npm run set-secrets
 ```
@@ -85,7 +83,7 @@ npm run set-secrets
 npm run set-secrets
 ```
 
-When `.dev.vars` does not exist (or with `--prompt`), `npm run set-secrets` inspects existing secrets via `wrangler secret list`, prompts with hidden input for any missing keys (press Enter to skip optional or later keys), validates formats locally, and uploads them in a single `wrangler secret bulk` request. Use `--only KEY1,KEY2` or `--all` to rotate existing secrets.
+When `.secrets.env` does not exist (or with `--prompt`), `npm run set-secrets` inspects existing secrets via `wrangler secret list`, prompts with hidden input for any missing keys (press Enter to skip optional or later keys), validates formats locally, and uploads them in a single `wrangler secret bulk` request. Use `--only KEY1,KEY2` or `--all` to rotate existing secrets.
 
 | Name                      | Value                                                        |
 |---------------------------|--------------------------------------------------------------|

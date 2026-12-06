@@ -2,6 +2,7 @@ node_modules/
 .wrangler/
 .dev.vars*
 .env*
+.secrets.env*
 coverage/
 *.log
 config/release.yaml*

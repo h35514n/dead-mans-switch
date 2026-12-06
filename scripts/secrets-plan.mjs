@@ -152,3 +152,49 @@ export function planSecrets(entries, { strict = false, onlyKeys } = {}) {
 
   return { upload, skipped, errors };
 }
+
+export function populateEnvFile(contents, generators) {
+  const lines = contents.split(/\r?\n/);
+  const updated = [];
+  const preserved = [];
+  const values = {};
+  const seen = new Set();
+
+  const nextLines = lines.map(line => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) return line;
+    const withoutExport = trimmed.startsWith('export ') ? trimmed.slice(7).trimStart() : trimmed;
+    const separator = withoutExport.indexOf('=');
+    if (separator <= 0) return line;
+    const key = withoutExport.slice(0, separator).trim();
+    if (!Object.hasOwn(generators, key)) return line;
+    seen.add(key);
+    const current = unquote(withoutExport.slice(separator + 1).trim());
+    if (current) {
+      preserved.push(key);
+      return line;
+    }
+    const generated = generators[key]();
+    updated.push(key);
+    values[key] = generated;
+    return `${key}=${generated}`;
+  });
+
+  const missingKeys = Object.keys(generators).filter(key => !seen.has(key));
+  if (missingKeys.length > 0) {
+    if (nextLines.length > 0 && nextLines[nextLines.length - 1] !== '') nextLines.push('');
+    for (const key of missingKeys) {
+      const generated = generators[key]();
+      updated.push(key);
+      values[key] = generated;
+      nextLines.push(`${key}=${generated}`);
+    }
+  }
+
+  return {
+    contents: `${nextLines.join('\n').replace(/\n*$/, '')}\n`,
+    updated,
+    preserved,
+    values,
+  };
+}

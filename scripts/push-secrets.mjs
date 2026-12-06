@@ -84,7 +84,7 @@ function listRemoteSecretNames() {
 
 async function promptForSecrets(targetKeys, remoteSet, includeAll) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    throw new Error('No .dev.vars file found and stdin/stdout is not a TTY; create .dev.vars or pass --file PATH.');
+    throw new Error('No .secrets.env file found and stdin/stdout is not a TTY; create .secrets.env (`npm run setup`) or pass --file PATH.');
   }
   const keysToAsk = remoteSet && !includeAll
     ? targetKeys.filter(key => !remoteSet.has(key))
@@ -153,11 +153,11 @@ async function main() {
     throw new Error('wrangler.jsonc is missing; copy wrangler.example.jsonc and fill in your D1 database ID.');
   }
 
-  const defaultDevVars = join(root, '.dev.vars');
-  const filePath = options.file ? resolve(root, options.file) : defaultDevVars;
+  const defaultSecretsFile = join(root, '.secrets.env');
+  const filePath = options.file ? resolve(root, options.file) : defaultSecretsFile;
   let entries;
 
-  if (!options.prompt && (options.file || existsSync(defaultDevVars))) {
+  if (!options.prompt && (options.file || existsSync(defaultSecretsFile))) {
     if (!existsSync(filePath)) {
       throw new Error(`Secret file not found: ${filePath}`);
     }
