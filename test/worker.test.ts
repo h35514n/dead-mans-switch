@@ -231,6 +231,7 @@ test('recovery token opens a short-lived view of the latest location before rele
     assert.equal(first.status, 200);
     assert.equal(first.headers.get('Cache-Control'), 'no-store');
     const previewHtml = await first.text();
+    assert.match(previewHtml, /p\{margin:0;line-height:1\.5\}/);
     assert.match(previewHtml, /40, -70/);
     assert.match(previewHtml, new RegExp(`Last fix: ${formatDisplayTime(Math.floor(now / 1000), f.config)}`));
     assert.doesNotMatch(previewHtml, /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);

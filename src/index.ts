@@ -391,7 +391,7 @@ async function ingestLocation(request: Request, env: Env): Promise<Response> {
 }
 
 async function locationPage(env: Env, row: StateRow, config: ReleaseConfig, title = 'Last known whereabouts'): Promise<Response> {
-  const heading = `<title>${title}</title><h1>${title}</h1>`;
+  const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><style>body{font:1.1rem system-ui;max-width:48rem;margin:3rem auto;padding:1rem}p{margin:0;line-height:1.5}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccc}</style><title>${title}</title><h1>${title}</h1>`;
   const cutoff = (row.last_checkin_at === null ? Date.now() : row.last_checkin_at * 1000) - locationLeadMs;
   const history = (await env.DB.prepare(`SELECT fix_at_ms, lat, lon, accuracy, received_at_ms
     FROM location_fixes WHERE fix_at_ms >= ? ORDER BY fix_at_ms ASC`).bind(cutoff).all<LocationRow>()).results;
@@ -403,14 +403,14 @@ async function locationPage(env: Env, row: StateRow, config: ReleaseConfig, titl
     ? `<div style="overflow-x:auto"><table><thead><tr><th>Fix time</th><th>Coordinates</th><th>Accuracy</th></tr></thead><tbody>${historyRows}</tbody></table></div>`
     : '<p>No fixes are stored in this window. Earlier uploads cannot be recovered.</p>'}`;
   if (row.location_lat === null || row.location_lon === null || row.location_fix_at_ms === null) {
-    return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="60">${heading}<p>No location has been received yet. Refresh this page later.</p>${historySection}</html>`);
+    return html(`<!doctype html><html lang="en">${head}<p>No location has been received yet. Refresh this page later.</p>${historySection}</html>`);
   }
   const age = Math.max(0, Math.floor((Date.now() - row.location_fix_at_ms) / 60000));
   const ageText = age < 60 ? `${age} minutes` : `${Math.floor(age / 60)} hours`;
   const lat = row.location_lat;
   const lon = row.location_lon;
   const map = `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`;
-  return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><style>body{font:1.1rem system-ui;max-width:48rem;margin:3rem auto;padding:1rem}p{line-height:1.5}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccc}</style>${heading}<p>Last fix: ${formatDisplayTimeMs(row.location_fix_at_ms, config)} (${ageText} ago).</p><p>Coordinates: ${lat}, ${lon}</p><p>Accuracy: ${row.location_accuracy === null ? 'unknown' : `within ${row.location_accuracy} meters`}</p><p>Received: ${row.location_received_at_ms === null ? 'unknown' : formatDisplayTimeMs(row.location_received_at_ms, config)}</p><p><a href="${map}" rel="noreferrer noopener">Open in OpenStreetMap</a></p><p>This is the phone's last reported location. It may be out of date.</p>${historySection}</html>`);
+  return html(`<!doctype html><html lang="en">${head}<p>Last fix: ${formatDisplayTimeMs(row.location_fix_at_ms, config)} (${ageText} ago).</p><p>Coordinates: ${lat}, ${lon}</p><p>Accuracy: ${row.location_accuracy === null ? 'unknown' : `within ${row.location_accuracy} meters`}</p><p>Received: ${row.location_received_at_ms === null ? 'unknown' : formatDisplayTimeMs(row.location_received_at_ms, config)}</p><p><a href="${map}" rel="noreferrer noopener">Open in OpenStreetMap</a></p><p>This is the phone's last reported location. It may be out of date.</p>${historySection}</html>`);
 }
 
 async function whereabouts(request: Request, env: Env, config: ReleaseConfig): Promise<Response> {
