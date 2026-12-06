@@ -145,9 +145,33 @@ Record the deployed `https://...workers.dev` URL.
 
 Install Overland on your iPhone. Set its Server URL to
 `https://...workers.dev/location/ingest` and its Access Token to the value of
-`LOCATION_INGEST_TOKEN`. Enable tracking. Choose Significant Location tracking,
-Only Latest logging, and 100 m desired accuracy. Leave Send only on Wi-Fi off.
-In iOS Settings, allow Overland to access location Always.
+`LOCATION_INGEST_TOKEN`.
+
+Suggested Overland settings (Tracker and Settings tabs):
+
+| Setting                              | Suggested value | Notes                                                                                     |
+|--------------------------------------|-----------------|-------------------------------------------------------------------------------------------|
+| `Send Interval` (Tracker tab)        | `5m`            | Slider from `1s` to `30m` (or `Off`); `5m`–`15m` uploads promptly without excess battery  |
+| `Tracking Enabled`                   | `On`            | Enables location logging                                                                  |
+| `Continuous Tracking Mode`           | `Significant`   | Low-battery mode; wakes on cell-tower or Wi-Fi environment changes                        |
+| `Visit Tracking`                     | `On`            | Records low-power iOS arrival/departure points when stopped (~3+ min)                     |
+| `Desired Accuracy`                   | `100m`          | Faster indoor fixes and gentler on battery than `10m`                                     |
+| `Activity Type`                      | `Other`         | Best general-purpose default                                                              |
+| `Show Background Location Indicator` | `Yes`           | Helps keep background location active                                                     |
+| `Pause Updates Automatically`        | `No`            | Prevents iOS from pausing updates while stationary                                        |
+| `Logging Mode`                       | `All Data`      | Keeps queued fixes for `Location history` (use `Only Latest` to send only the newest fix) |
+| `Locations per Batch`                | `50`            | Well under the Worker's `2000`-point limit; `100`–`200` is also fine with `All Data`      |
+| `Resume with Geofence`               | `Off`           | Only applies when `Pause Updates Automatically` is `Yes`                                  |
+| `Min Distance Between Points`        | `10m`           | Use `50m`–`100m` to reduce stationary jitter if you switch to `Both` or `Standard`         |
+| `Min Time Between Points`            | `1m`            | Minimum interval between recorded points                                                  |
+| `Enable notifications`               | `On`            | Alerts you if iOS stops background tracking                                               |
+
+In iPhone **Settings → Overland**, check these system settings as well:
+
+- **Location:** set to **Always** with **Precise Location** turned **On**.
+- **Cellular Data:** keep enabled for Overland so batches still upload away from Wi-Fi.
+- **Background App Refresh:** keep enabled (globally and for Overland) so iOS permits background uploads.
+- **Low Power Mode:** when enabled, iOS throttles background location tracking and network uploads, delaying fixes.
 
 The Worker accepts Overland's GeoJSON. It keeps the latest fix and a history
 of fixes from three hours before the last check-in onward. It accepts offline
