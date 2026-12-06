@@ -48,19 +48,23 @@ async function locationUrl(env: Env, config: ReleaseConfig, cycle: string): Prom
   if (!config.locationBaseUrl || !env.LOCATION_SHARE_SECRET) throw new Error('Location sharing is not configured');
   return `${config.locationBaseUrl}/whereabouts/${cycle}/${await locationSignature(env.LOCATION_SHARE_SECRET, cycle)}`;
 }
-function displayParts(seconds: number, config: ReleaseConfig): Record<string, string> {
+function displayParts(ms: number, config: ReleaseConfig): Record<string, string> {
   const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: config.displayTimeZone, weekday: 'short', month: 'numeric', day: 'numeric',
+    timeZone: config.displayTimeZone, weekday: 'short', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hour12: true,
   });
   return Object.fromEntries(
-    formatter.formatToParts(seconds * 1000).map(part => [part.type, part.value]),
+    formatter.formatToParts(ms).map(part => [part.type, part.value]),
   );
 }
 
-function formatDisplayTime(seconds: number, config: ReleaseConfig): string {
-  const parts = displayParts(seconds, config);
+function formatDisplayTimeMs(ms: number, config: ReleaseConfig): string {
+  const parts = displayParts(ms, config);
   return `${parts.weekday} ${parts.month}/${parts.day} ${parts.hour}:${parts.minute}${parts.dayPeriod.toLowerCase()} ${config.displayTimeZoneLabel}`;
+}
+
+function formatDisplayTime(seconds: number, config: ReleaseConfig): string {
+  return formatDisplayTimeMs(seconds * 1000, config);
 }
 
 const epoch = () => Math.floor(Date.now() / 1000);
@@ -386,17 +390,17 @@ async function ingestLocation(request: Request, env: Env): Promise<Response> {
   return json({ result: 'ok' });
 }
 
-async function locationPage(env: Env, row: StateRow, title = 'Last known whereabouts'): Promise<Response> {
+async function locationPage(env: Env, row: StateRow, config: ReleaseConfig, title = 'Last known whereabouts'): Promise<Response> {
   const heading = `<title>${title}</title><h1>${title}</h1>`;
   const cutoff = (row.last_checkin_at === null ? Date.now() : row.last_checkin_at * 1000) - locationLeadMs;
   const history = (await env.DB.prepare(`SELECT fix_at_ms, lat, lon, accuracy, received_at_ms
     FROM location_fixes WHERE fix_at_ms >= ? ORDER BY fix_at_ms ASC`).bind(cutoff).all<LocationRow>()).results;
   const historyRows = history.map(fix => {
     const map = `https://www.openstreetmap.org/?mlat=${fix.lat}&mlon=${fix.lon}#map=15/${fix.lat}/${fix.lon}`;
-    return `<tr><td>${new Date(fix.fix_at_ms).toISOString()}</td><td><a href="${map}" rel="noreferrer noopener">${fix.lat}, ${fix.lon}</a></td><td>${fix.accuracy === null ? 'unknown' : `${fix.accuracy} m`}</td></tr>`;
+    return `<tr><td>${formatDisplayTimeMs(fix.fix_at_ms, config)}</td><td><a href="${map}" rel="noreferrer noopener">${fix.lat}, ${fix.lon}</a></td><td>${fix.accuracy === null ? 'unknown' : `${fix.accuracy} m`}</td></tr>`;
   }).join('');
-  const historySection = `<h2>Location history</h2><p>${history.length} stored fixes since ${new Date(cutoff).toISOString()}.</p>${history.length
-    ? `<div style="overflow-x:auto"><table><thead><tr><th>Fix time (UTC)</th><th>Coordinates</th><th>Accuracy</th></tr></thead><tbody>${historyRows}</tbody></table></div>`
+  const historySection = `<h2>Location history</h2><p>${history.length} stored fixes since ${formatDisplayTimeMs(cutoff, config)}.</p>${history.length
+    ? `<div style="overflow-x:auto"><table><thead><tr><th>Fix time</th><th>Coordinates</th><th>Accuracy</th></tr></thead><tbody>${historyRows}</tbody></table></div>`
     : '<p>No fixes are stored in this window. Earlier uploads cannot be recovered.</p>'}`;
   if (row.location_lat === null || row.location_lon === null || row.location_fix_at_ms === null) {
     return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="60">${heading}<p>No location has been received yet. Refresh this page later.</p>${historySection}</html>`);
@@ -406,10 +410,10 @@ async function locationPage(env: Env, row: StateRow, title = 'Last known whereab
   const lat = row.location_lat;
   const lon = row.location_lon;
   const map = `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`;
-  return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><style>body{font:1.1rem system-ui;max-width:48rem;margin:3rem auto;padding:1rem}p{line-height:1.5}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccc}</style>${heading}<p>Last fix: ${new Date(row.location_fix_at_ms).toISOString()} (${ageText} ago).</p><p>Coordinates: ${lat}, ${lon}</p><p>Accuracy: ${row.location_accuracy === null ? 'unknown' : `within ${row.location_accuracy} meters`}</p><p>Received: ${row.location_received_at_ms === null ? 'unknown' : new Date(row.location_received_at_ms).toISOString()}</p><p><a href="${map}" rel="noreferrer noopener">Open in OpenStreetMap</a></p><p>This is the phone's last reported location. It may be out of date.</p>${historySection}</html>`);
+  return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><style>body{font:1.1rem system-ui;max-width:48rem;margin:3rem auto;padding:1rem}p{line-height:1.5}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccc}</style>${heading}<p>Last fix: ${formatDisplayTimeMs(row.location_fix_at_ms, config)} (${ageText} ago).</p><p>Coordinates: ${lat}, ${lon}</p><p>Accuracy: ${row.location_accuracy === null ? 'unknown' : `within ${row.location_accuracy} meters`}</p><p>Received: ${row.location_received_at_ms === null ? 'unknown' : formatDisplayTimeMs(row.location_received_at_ms, config)}</p><p><a href="${map}" rel="noreferrer noopener">Open in OpenStreetMap</a></p><p>This is the phone's last reported location. It may be out of date.</p>${historySection}</html>`);
 }
 
-async function whereabouts(request: Request, env: Env): Promise<Response> {
+async function whereabouts(request: Request, env: Env, config: ReleaseConfig): Promise<Response> {
   const match = /^\/whereabouts\/([0-9a-f-]{36})\/([0-9a-f]{64})$/i.exec(new URL(request.url).pathname);
   if (!match || !env.LOCATION_SHARE_SECRET) return json({ error: 'Not found' }, 404);
   const row = await state(env);
@@ -420,14 +424,14 @@ async function whereabouts(request: Request, env: Env): Promise<Response> {
   }
   const expected = await locationSignature(env.LOCATION_SHARE_SECRET, match[1]);
   if (expected !== match[2].toLowerCase()) return json({ error: 'Not found' }, 404);
-  return locationPage(env, row);
+  return locationPage(env, row, config);
 }
 
 function previewForm(message = 'This is a test. No release occurred. Enter your recovery token to view your location history.'): Response {
   return html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Location preview</title><h1>Location preview</h1><p>${message}</p><form method="post" action="/whereabouts/preview"><label>Recovery token<input name="token" type="password" required autocomplete="off"></label><button type="submit">View location</button></form></html>`);
 }
 
-async function previewLocation(request: Request, env: Env): Promise<Response> {
+async function previewLocation(request: Request, env: Env, config: ReleaseConfig): Promise<Response> {
   const path = new URL(request.url).pathname;
   if (path === '/whereabouts/preview' && request.method === 'GET') return previewForm();
   if (path === '/whereabouts/preview' && request.method === 'POST') {
@@ -450,7 +454,7 @@ async function previewLocation(request: Request, env: Env): Promise<Response> {
   if (expires <= epoch() || expires > epoch() + 900) return json({ error: 'Not found' }, 404);
   const expected = await locationSignature(env.LOCATION_SHARE_SECRET, `preview:${expires}`);
   if (match[2].toLowerCase() !== expected) return json({ error: 'Not found' }, 404);
-  return locationPage(env, await state(env), 'Location preview');
+  return locationPage(env, await state(env), config, 'Location preview');
 }
 
 async function verifyResend(request: Request, body: string, secret: string): Promise<boolean> {
@@ -509,10 +513,10 @@ async function telegramWebhook(request: Request, env: Env, config: ReleaseConfig
     const lines = [`Status: ${current.status[0].toUpperCase()}${current.status.slice(1)}`];
     lines.push(`Delivery jobs needing attention: ${problems?.count ?? 0}`);
     if (current.location_fix_at_ms !== null) {
-      lines.push(`Last location fix: ${new Date(current.location_fix_at_ms).toISOString()}`);
+      lines.push(`Last location:   ${formatDisplayTimeMs(current.location_fix_at_ms, config)}`);
     }
     if (current.status === 'armed' && current.last_checkin_at !== null) {
-      lines.push(`Last check-in: ${formatDisplayTime(current.last_checkin_at, config)}`);
+      lines.push(`Last check-in:  ${formatDisplayTime(current.last_checkin_at, config)}`);
       lines.push(`Next check-in: ${formatDisplayTime(nextCheckinAt(current.last_checkin_at, timingFor(current)), config)}`);
     }
     reply = lines.join('\n');
@@ -567,8 +571,8 @@ export function createWorker(config: ReleaseConfig) {
       const path = new URL(request.url).pathname;
       try {
         if (path === '/location/ingest' && request.method === 'POST') return ingestLocation(request, env);
-        if (path.startsWith('/whereabouts/preview')) return previewLocation(request, env);
-        if (path.startsWith('/whereabouts/') && request.method === 'GET') return whereabouts(request, env);
+        if (path.startsWith('/whereabouts/preview')) return previewLocation(request, env, config);
+        if (path.startsWith('/whereabouts/') && request.method === 'GET') return whereabouts(request, env, config);
         if (path === '/telegram/webhook' && request.method === 'POST') return telegramWebhook(request, env, config);
         if (path === '/resend/webhook' && request.method === 'POST') return resendWebhook(request, env, config);
         if (path === '/check-in' && request.method === 'GET') return page('Enter your recovery token to confirm a check-in.');

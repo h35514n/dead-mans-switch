@@ -134,19 +134,20 @@ test('an armed cycle without a timing snapshot keeps the old deadlines', async (
 
 test('Eastern Time format follows daylight saving changes', () => {
   const config = parseReleaseConfig({ ...structuredClone(exampleYaml), arming_enabled: true });
-  assert.equal(formatDisplayTime(Date.parse('2026-12-03T12:44:00Z') / 1000, config), 'Thu 12/3 07:44am ET');
-  assert.equal(formatDisplayTime(Date.parse('2026-07-03T11:44:00Z') / 1000, config), 'Fri 7/3 07:44am ET');
+  assert.equal(formatDisplayTime(Date.parse('2026-12-03T12:44:00Z') / 1000, config), 'Thu 12/03 07:44am ET');
+  assert.equal(formatDisplayTime(Date.parse('2026-07-03T11:44:00Z') / 1000, config), 'Fri 07/03 07:44am ET');
 });
 
-test('/status reports full check-in times in Eastern Time', async () => {
+test('/status reports full check-in and location times in Eastern Time', async () => {
   const f = fixture();
   try {
     await arm(f.env, Date.parse('2026-12-03T12:44:00Z') / 1000, f.config);
     assert.equal(await sendCommand(f, '/status', 99),
-      'Status: Armed\nDelivery jobs needing attention: 0\nLast check-in: Thu 12/3 07:44am ET\nNext check-in: Sat 12/5 07:44am ET');
-    f.db.prepare('UPDATE switch_state SET last_checkin_at = ?').run(Date.parse('2026-07-03T11:44:00Z') / 1000);
+      'Status: Armed\nDelivery jobs needing attention: 0\nLast check-in:  Thu 12/03 07:44am ET\nNext check-in: Sat 12/05 07:44am ET');
+    f.db.prepare('UPDATE switch_state SET last_checkin_at = ?, location_fix_at_ms = ?')
+      .run(Date.parse('2026-07-03T11:44:00Z') / 1000, Date.parse('2026-07-03T11:44:00Z'));
     assert.equal(await sendCommand(f, '/status', 103),
-      'Status: Armed\nDelivery jobs needing attention: 0\nLast check-in: Fri 7/3 07:44am ET\nNext check-in: Sun 7/5 07:44am ET');
+      'Status: Armed\nDelivery jobs needing attention: 0\nLast location:   Fri 07/03 07:44am ET\nLast check-in:  Fri 07/03 07:44am ET\nNext check-in: Sun 07/05 07:44am ET');
   } finally { f.restore(); }
 });
 
@@ -229,7 +230,10 @@ test('recovery token opens a short-lived view of the latest location before rele
     const first = await f.worker.fetch(new Request(link), f.env);
     assert.equal(first.status, 200);
     assert.equal(first.headers.get('Cache-Control'), 'no-store');
-    assert.match(await first.text(), /40, -70/);
+    const previewHtml = await first.text();
+    assert.match(previewHtml, /40, -70/);
+    assert.match(previewHtml, new RegExp(`Last fix: ${formatDisplayTime(Math.floor(now / 1000), f.config)}`));
+    assert.doesNotMatch(previewHtml, /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
     await uploadLocation(f, [overlandPoint(-71, 41, now + 1000)]);
     assert.match(await (await f.worker.fetch(new Request(link), f.env)).text(), /41, -71/);
     const expired = Math.floor(Date.now() / 1000) - 1;
@@ -477,6 +481,16 @@ test('release location link updates, expires, and can be revoked or replaced by 
     const firstPage = await first.text();
     assert.match(firstPage, /40, -70/);
     assert.match(firstPage, /1 stored fixes/);
+    const expectedFixTime = formatDisplayTime(now - 60, f.config);
+    const expectedCutoff = formatDisplayTime(now - RELEASE_AFTER - 3 * 3600, f.config);
+    const receivedMs = Number(f.db.prepare('SELECT location_received_at_ms FROM switch_state').get()?.location_received_at_ms);
+    const expectedReceived = formatDisplayTime(Math.floor(receivedMs / 1000), f.config);
+    assert.match(firstPage, new RegExp(`Last fix: ${expectedFixTime}`));
+    assert.match(firstPage, new RegExp(`Received: ${expectedReceived}`));
+    assert.match(firstPage, new RegExp(`1 stored fixes since ${expectedCutoff}\\.`));
+    assert.match(firstPage, /<th>Fix time<\/th>/);
+    assert.match(firstPage, new RegExp(`<td>${expectedFixTime}</td>`));
+    assert.doesNotMatch(firstPage, /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
     await uploadLocation(f, [overlandPoint(-71, 41, (now + 1) * 1000)]);
     const updated = await f.worker.fetch(new Request(link), f.env);
     const updatedPage = await updated.text();
