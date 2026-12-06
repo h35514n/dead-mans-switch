@@ -40,6 +40,7 @@ The switch starts **unarmed** and runs on a 15-minute Cloudflare Cron Trigger (`
 | `npm run migrate -- --plan` | Show pending D1 schema migrations without applying changes |
 | `npm run migrate`           | Apply missing D1 columns/tables to the remote database     |
 | `npm run tokens`            | Generate recovery, webhook, and location tokens locally    |
+| `npm run set-secrets`       | Validate and upload Worker secrets (via `.dev.vars` or TTY) |
 | `npm run build`             | Validate private config and bundle without deploying       |
 | `npm run deploy`            | Build config, run D1 migrations, and deploy the Worker     |
 

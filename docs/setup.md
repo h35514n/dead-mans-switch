@@ -67,7 +67,25 @@ Record the deployed `https://...workers.dev` URL.
 
 Do not put secrets in `config/release.yaml` or `wrangler.jsonc`. D1 preserves switch state and Wrangler preserves secrets across deployments.
 
-Add each required secret with `npx wrangler secret put NAME` (each upload deploys a new Worker version):
+You can upload secrets in a single batch using either a local `.dev.vars` file (ignored by Git) or interactive hidden prompts:
+
+**Option A — From `.dev.vars`:**
+
+```sh
+cp config/secrets.example.env .dev.vars
+chmod 600 .dev.vars
+# Fill in available secrets (leave RESEND_WEBHOOK_SECRET blank until step 6)
+npm run set-secrets -- --plan
+npm run set-secrets
+```
+
+**Option B — Interactive prompts (no secrets saved to disk):**
+
+```sh
+npm run set-secrets
+```
+
+When `.dev.vars` does not exist (or with `--prompt`), `npm run set-secrets` inspects existing secrets via `wrangler secret list`, prompts with hidden input for any missing keys (press Enter to skip optional or later keys), validates formats locally, and uploads them in a single `wrangler secret bulk` request. Use `--only KEY1,KEY2` or `--all` to rotate existing secrets.
 
 | Name                      | Value                                                        |
 |---------------------------|--------------------------------------------------------------|
@@ -81,7 +99,7 @@ Add each required secret with `npx wrangler secret put NAME` (each upload deploy
 | `LOCATION_SHARE_SECRET`   | Separate random secret of at least 32 characters for links   |
 
 Notes:
-- Set `RESEND_WEBHOOK_SECRET` after creating the Resend webhook in step 6.
+- Set `RESEND_WEBHOOK_SECRET` after creating the Resend webhook in step 6 (for example, `npm run set-secrets -- --only RESEND_WEBHOOK_SECRET`).
 - `npm run tokens` generates `RECOVERY_TOKEN` / `RECOVERY_TOKEN_SHA256`, `TELEGRAM_WEBHOOK_SECRET`, `LOCATION_INGEST_TOKEN`, and `LOCATION_SHARE_SECRET`. If you enable `location_link: true`, also enter `LOCATION_INGEST_TOKEN` as Overland's Access Token.
 - On an existing Worker, `wrangler deploy` removes dashboard plaintext variables absent from `wrangler.jsonc`, while keeping secrets intact. Use `npx wrangler secret list` to find and remove any obsolete secrets.
 
