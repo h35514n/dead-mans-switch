@@ -44,4 +44,4 @@ npm run check
 npm test
 ```
 
-`npm run check` validates against `config/release.example.yaml` and runs `tsc --noEmit`. Tests run against an in-memory SQLite database with mocked network responses and send no real emails or Telegram messages. Run `npx wrangler deploy --dry-run --config wrangler.jsonc` to validate your private configuration bundle without deploying.
+`npm run check` validates against `config/release.example.yaml` and runs `tsc --noEmit`. Tests run against an in-memory SQLite database with mocked network responses and send no real emails or Telegram messages. Run `npm run build` to validate your private configuration and bundle without deploying.

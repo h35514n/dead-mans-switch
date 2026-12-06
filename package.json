@@ -7,6 +7,8 @@
     "check": "node scripts/build-release-config.mjs --example && tsc --noEmit",
     "dev": "wrangler dev --config wrangler.jsonc",
     "migrate": "node scripts/run-migrations.mjs",
+    "tokens": "node scripts/generate-tokens.mjs",
+    "build": "wrangler deploy --dry-run --config wrangler.jsonc",
     "deploy": "node scripts/build-release-config.mjs && npm run migrate && wrangler deploy --config wrangler.jsonc"
   },
   "devDependencies": {

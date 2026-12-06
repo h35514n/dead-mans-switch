@@ -21,38 +21,39 @@ The switch starts **unarmed** and runs on a 15-minute Cloudflare Cron Trigger (`
 
 ### Telegram bot commands
 
-| Command                    | Purpose                                                              |
-|----------------------------|----------------------------------------------------------------------|
-| `/status`                  | Show switch state, outbox attention count, last location, check-ins  |
-| `/checkin`                 | Reset the check-in clock when armed                                  |
-| `/arm`                     | Arm an unarmed or released switch (requires `arming_enabled: true`)  |
-| `/testrelease`             | Send clearly labeled test emails to recipients using preview links   |
-| `/revokelocation`          | Revoke the active release whereabouts link immediately               |
-| `/retry ID [new-email]`    | Requeue a `bounced`, `failed`, or `uncertain` outbox job             |
+| Command                 | Purpose                                                             |
+|-------------------------|---------------------------------------------------------------------|
+| `/status`               | Show switch state, outbox attention count, last location, check-ins |
+| `/checkin`              | Reset the check-in clock when armed                                 |
+| `/arm`                  | Arm an unarmed or released switch (requires `arming_enabled: true`) |
+| `/testrelease`          | Send clearly labeled test emails to recipients using preview links  |
+| `/revokelocation`       | Revoke the active release whereabouts link immediately              |
+| `/retry ID [new-email]` | Requeue a `bounced`, `failed`, or `uncertain` outbox job            |
 
 ### CLI & npm scripts
 
-| Command                                             | Purpose                                                       |
-|-----------------------------------------------------|---------------------------------------------------------------|
-| `npm ci`                                            | Install dependencies (requires Node.js 22.18+)                |
-| `npm run check`                                     | Validate example config and run TypeScript type checking      |
-| `npm test`                                          | Run the full test suite against in-memory SQLite              |
-| `npm run migrate -- --plan`                         | Show pending D1 schema migrations without applying changes    |
-| `npm run migrate`                                   | Apply missing D1 columns/tables to the remote database        |
-| `npx wrangler deploy --dry-run --config wrangler.jsonc` | Validate private config and bundle without deploying      |
-| `npm run deploy`                                    | Build config, run D1 migrations, and deploy the Worker        |
+| Command                     | Purpose                                                    |
+|-----------------------------|------------------------------------------------------------|
+| `npm ci`                    | Install dependencies (requires Node.js 22.18+)             |
+| `npm run check`             | Validate example config and run TypeScript type checking   |
+| `npm test`                  | Run the full test suite against in-memory SQLite           |
+| `npm run migrate -- --plan` | Show pending D1 schema migrations without applying changes |
+| `npm run migrate`           | Apply missing D1 columns/tables to the remote database     |
+| `npm run tokens`            | Generate recovery, webhook, and location tokens locally    |
+| `npm run build`             | Validate private config and bundle without deploying       |
+| `npm run deploy`            | Build config, run D1 migrations, and deploy the Worker     |
 
 ### Worker endpoints
 
-| Endpoint                                | Purpose                                                                 |
-|-----------------------------------------|-------------------------------------------------------------------------|
-| `GET/POST /check-in`                    | Recovery-token check-in page (backup if Telegram is unavailable)        |
-| `GET/POST /whereabouts/preview`         | Token-gated preview of the live latest fix and history (15-min session) |
-| `GET /whereabouts/<cycle>/<signature>`  | Signed recipient whereabouts page created upon release                  |
-| `POST /location/ingest`                 | Bearer-authenticated Overland GeoJSON upload endpoint                   |
-| `POST /telegram/webhook`                | Telegram Bot API webhook                                                |
-| `POST /resend/webhook`                  | Resend Svix-signed delivery/bounce event webhook                        |
-| `GET /health`                           | D1 connectivity check                                                   |
+| Endpoint                               | Purpose                                                                 |
+|----------------------------------------|-------------------------------------------------------------------------|
+| `GET/POST /check-in`                   | Recovery-token check-in page (backup if Telegram is unavailable)        |
+| `GET/POST /whereabouts/preview`        | Token-gated preview of the live latest fix and history (15-min session) |
+| `GET /whereabouts/<cycle>/<signature>` | Signed recipient whereabouts page created upon release                  |
+| `POST /location/ingest`                | Bearer-authenticated Overland GeoJSON upload endpoint                   |
+| `POST /telegram/webhook`               | Telegram Bot API webhook                                                |
+| `POST /resend/webhook`                 | Resend Svix-signed delivery/bounce event webhook                        |
+| `GET /health`                          | D1 connectivity check                                                   |
 
 ## Documentation
 

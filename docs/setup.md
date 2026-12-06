@@ -8,14 +8,13 @@ Follow these steps to provision accounts, initialize D1, set Worker secrets, dep
 2. **Cloudflare:** Create an account and authenticate locally with `npx wrangler login`. Create a D1 database with `npx wrangler d1 create dead-mans-switch` and save its database ID for `wrangler.jsonc`.
 3. **Resend:** Verify a sending domain, choose a sender address on that domain, and create an API key with email sending access.
 4. **Healthchecks.io:** Create a check with a 15-minute period and 20-minute grace, connect its separate Telegram integration to your account, and copy the ping URL. A missed scheduled run will alert you independently of the Worker.
-5. **Recovery token:** Generate a long random token and store it in your password manager:
+5. **Tokens and secrets:** Generate a recovery token (plus its SHA-256 digest and the webhook/location secrets) in one command:
 
    ```sh
-   openssl rand -hex 32
-   printf '%s' 'YOUR_TOKEN' | shasum -a 256
+   npm run tokens
    ```
 
-   Do not store the raw token in Cloudflare or this repository—only its lowercase SHA-256 hex digest goes into a Worker secret.
+   Save `RECOVERY_TOKEN` in your password manager—do not store the raw token in Cloudflare or this repository. Only `RECOVERY_TOKEN_SHA256` goes into the Worker secret. Use the generated `TELEGRAM_WEBHOOK_SECRET`, and (if using `location_link: true`) `LOCATION_INGEST_TOKEN` and `LOCATION_SHARE_SECRET`.
 
 ## 2. Create private configuration files
 
@@ -50,13 +49,13 @@ Migration files may contain only `ALTER TABLE ... ADD COLUMN ...` or `CREATE TAB
 
 ## 4. Validate and deploy the unarmed Worker
 
-Run local checks and a dry-run bundle before publishing:
+Run local checks and build the bundle with your private configuration before publishing:
 
 ```sh
 npm ci
 npm run check
 npm test
-npx wrangler deploy --dry-run --config wrangler.jsonc
+npm run build
 npm run deploy
 ```
 
@@ -83,7 +82,7 @@ Add each required secret with `npx wrangler secret put NAME` (each upload deploy
 
 Notes:
 - Set `RESEND_WEBHOOK_SECRET` after creating the Resend webhook in step 6.
-- If you enable location links (`location_link: true`), generate both location secrets with `openssl rand -hex 32`.
+- `npm run tokens` generates `RECOVERY_TOKEN` / `RECOVERY_TOKEN_SHA256`, `TELEGRAM_WEBHOOK_SECRET`, `LOCATION_INGEST_TOKEN`, and `LOCATION_SHARE_SECRET`. If you enable `location_link: true`, also enter `LOCATION_INGEST_TOKEN` as Overland's Access Token.
 - On an existing Worker, `wrangler deploy` removes dashboard plaintext variables absent from `wrangler.jsonc`, while keeping secrets intact. Use `npx wrangler secret list` to find and remove any obsolete secrets.
 
 ## 6. Connect webhooks
