@@ -186,17 +186,45 @@ test('/testrelease sends each recipient their own content without releasing', as
       assert.equal(message.body?.subject, 'Dead man’s switch delivery test');
       assert.equal(message.body?.text,
         index === 0
-          ? '[This is a test. No release has occurred.]\n\nFirst line.\nSee new archive (https://example.com/new-archive).\n\nPlease confirm you received this email.'
-          : '[This is a test. No release has occurred.]\n\nRead the second archive.\n\nLast known whereabouts: https://example.com/whereabouts/preview\n\nPlease confirm you received this email.');
+          ? '[This is a test. No release has occurred.]\n\nFirst line.\nSee new archive (https://example.com/new-archive).\n\nLast heard from: unknown\n\nPlease confirm you received this email.'
+          : '[This is a test. No release has occurred.]\n\nRead the second archive.\n\nLast heard from: unknown\nLast known whereabouts:\nhttps://example.com/whereabouts/preview\n\nPlease confirm you received this email.');
       const html = String(message.body?.html);
       if (index === 0) {
         assert.match(html, /First line\.<br>See <a href="https:\/\/example\.com\/new-archive" rel="noreferrer noopener">new archive<\/a>\./);
+        assert.match(html, /<p>Last heard from: unknown<\/p>/);
       } else {
-        assert.match(html, /Last known whereabouts: <a href="https:\/\/example\.com\/whereabouts\/preview" rel="noreferrer noopener">https:\/\/example\.com\/whereabouts\/preview<\/a>/);
+        assert.match(html, /<p>Last heard from: unknown<br>Last known whereabouts:<br><a href="https:\/\/example\.com\/whereabouts\/preview" rel="noreferrer noopener">https:\/\/example\.com\/whereabouts\/preview<\/a><\/p>/);
       }
     }
     assert.equal(f.db.prepare('SELECT status FROM switch_state').get()?.status, 'unarmed');
     assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 0);
+  } finally { f.restore(); }
+});
+
+test('/testrelease includes elapsed check-in age when armed', async () => {
+  const f = fixture();
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    await arm(f.env, now - 28 * 3600 - 30, f.config);
+    assert.equal(await sendCommand(f, '/testrelease', 109),
+      'Test emails accepted by Resend. Ask each recipient to confirm receipt.');
+    const locationEmail = f.sent.find(x => x.url.includes('resend.com') && sentTo(x, 'two@example.com'));
+    assert.equal(locationEmail?.body?.text,
+      '[This is a test. No release has occurred.]\n\nRead the second archive.\n\nLast heard from: 28 hours ago\nLast known whereabouts:\nhttps://example.com/whereabouts/preview\n\nPlease confirm you received this email.');
+    assert.match(String(locationEmail?.body?.html),
+      /<p>Last heard from: 28 hours ago<br>Last known whereabouts:<br><a href="https:\/\/example\.com\/whereabouts\/preview" rel="noreferrer noopener">https:\/\/example\.com\/whereabouts\/preview<\/a><\/p>/);
+
+    f.db.prepare('UPDATE switch_state SET last_checkin_at = ?').run(Math.floor(Date.now() / 1000) - 65);
+    assert.equal(await sendCommand(f, '/testrelease', 110),
+      'Test emails accepted by Resend. Ask each recipient to confirm receipt.');
+    const oneMinuteEmail = f.sent.filter(x => x.url.includes('resend.com') && sentTo(x, 'one@example.com')).at(-1);
+    assert.match(String(oneMinuteEmail?.body?.text), /\n\nLast heard from: 1 minute ago\n\n/);
+
+    f.db.prepare('UPDATE switch_state SET last_checkin_at = ?').run(Math.floor(Date.now() / 1000) - 3605);
+    assert.equal(await sendCommand(f, '/testrelease', 111),
+      'Test emails accepted by Resend. Ask each recipient to confirm receipt.');
+    const oneHourEmail = f.sent.filter(x => x.url.includes('resend.com') && sentTo(x, 'one@example.com')).at(-1);
+    assert.match(String(oneHourEmail?.body?.text), /\n\nLast heard from: 1 hour ago\n\n/);
   } finally { f.restore(); }
 });
 
@@ -325,18 +353,20 @@ test('YAML release configuration accepts multiline markdown bodies and rejects b
   assert.throws(() => parseYaml('recipient_emails: []\nrecipient_emails: []\n', { uniqueKeys: true }), /unique/);
 });
 
-test('an omitted location link sends only the recipient body', async () => {
+test('an omitted location link omits the location URL while still appending last heard from', async () => {
   const base = structuredClone(exampleYaml);
   const recipient = base.recipient_emails[0];
   const config = parseReleaseConfig({ ...base, recipient_emails: [recipient] });
   assert.equal(releaseDeliveries(config)[0].payload, recipient.body);
+  assert.equal(releaseDeliveries(config, undefined, '28 hours ago')[0].payload,
+    `${recipient.body}\n\nLast heard from: 28 hours ago`);
   const f = fixture();
   try {
     await sendCommand(f, '/testrelease', 107);
     const email = f.sent.find(x => x.url.includes('resend.com') && sentTo(x, 'one@example.com'));
     assert.equal(email?.body?.text,
-      '[This is a test. No release has occurred.]\n\nRead the first archive.\n\nPlease confirm you received this email.');
-    assert.match(String(email?.body?.html), /<p>Read the first archive\.<\/p>/);
+      '[This is a test. No release has occurred.]\n\nRead the first archive.\n\nLast heard from: unknown\n\nPlease confirm you received this email.');
+    assert.match(String(email?.body?.html), /<p>Read the first archive\.<\/p>\n<p>Last heard from: unknown<\/p>/);
   } finally { f.restore(); }
 });
 
@@ -396,13 +426,13 @@ test('late scheduled check releases once to each recipient', async () => {
       [['Recipient One <one@example.com>'], 'Sender One <switch@example.com>', 'Important instructions'],
       [['Recipient Two <two@example.com>'], 'Sender Two <switch@example.com>', 'Instructions for recipient two'],
     ]);
-    assert.equal(sends[0].body?.text, 'Please check the archive (https://dropbox.com/archive).');
+    assert.equal(sends[0].body?.text, 'Please check the archive (https://dropbox.com/archive).\n\nLast heard from: 72 hours ago');
     assert.match(String(sends[0].body?.html),
-      /<p>Please check the <a href="https:\/\/dropbox\.com\/archive" rel="noreferrer noopener">archive<\/a>\.<\/p>/);
+      /<p>Please check the <a href="https:\/\/dropbox\.com\/archive" rel="noreferrer noopener">archive<\/a>\.<\/p>\n<p>Last heard from: 72 hours ago<\/p>/);
     assert.match(String(sends[1].body?.text),
-      /^Read the second archive\.\n\nLast known whereabouts: https:\/\/example\.com\/whereabouts\/[0-9a-f-]{36}\/[0-9a-f]{64}$/);
+      /^Read the second archive\.\n\nLast heard from: 72 hours ago\nLast known whereabouts:\nhttps:\/\/example\.com\/whereabouts\/[0-9a-f-]{36}\/[0-9a-f]{64}$/);
     assert.match(String(sends[1].body?.html),
-      /<p>Last known whereabouts: <a href="https:\/\/example\.com\/whereabouts\/[0-9a-f-]{36}\/[0-9a-f]{64}" rel="noreferrer noopener">https:\/\/example\.com\/whereabouts\/[0-9a-f-]{36}\/[0-9a-f]{64}<\/a><\/p>/);
+      /<p>Last heard from: 72 hours ago<br>Last known whereabouts:<br><a href="https:\/\/example\.com\/whereabouts\/[0-9a-f-]{36}\/[0-9a-f]{64}" rel="noreferrer noopener">https:\/\/example\.com\/whereabouts\/[0-9a-f-]{36}\/[0-9a-f]{64}<\/a><\/p>/);
     assert.equal(await checkin(f.env, 100 + RELEASE_AFTER + 501, f.config), false);
   } finally { f.restore(); }
 });
@@ -583,7 +613,7 @@ test('release uses the current recipient and content settings', async () => {
     assert.deepEqual(send?.body?.to, ['Current Recipient <current-recipient@example.com>']);
     assert.equal(send?.body?.from, 'Current Sender <current@example.com>');
     assert.equal(send?.body?.subject, 'Current instructions');
-    assert.equal(send?.body?.text, 'Current message with link (https://example.com/current).');
+    assert.equal(send?.body?.text, 'Current message with link (https://example.com/current).\n\nLast heard from: 72 hours ago');
     assert.match(String(send?.body?.html), /<a href="https:\/\/example\.com\/current" rel="noreferrer noopener">link<\/a>/);
     assert.equal(f.db.prepare('SELECT recipient FROM outbox WHERE id = 1').get()?.recipient,
       'current-recipient@example.com');

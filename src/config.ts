@@ -227,18 +227,24 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
     displayTimeZoneLabel, schedule, copy, recipients, locationBaseUrl };
 }
 
-export function releaseDeliveries(config: ReleaseConfig, locationUrl?: string): ReleaseDelivery[] {
+export function releaseDeliveries(
+  config: ReleaseConfig,
+  locationUrl?: string,
+  lastHeardFrom?: string,
+): ReleaseDelivery[] {
   return config.recipients.map(entry => {
     if (entry.locationLink && !locationUrl) throw new Error('Location URL is missing');
     if (entry.locationLink && !entry.linkLabel) throw new Error('Link label is missing');
+    const footer = [
+      ...(lastHeardFrom ? [`Last heard from: ${lastHeardFrom}`] : []),
+      ...(entry.locationLink && locationUrl ? [`${entry.linkLabel}\n${locationUrl}`] : []),
+    ];
     return {
       recipient: entry.toEmail,
       toName: entry.toName,
       sender: formatMailbox(entry.fromName, config.fromEmail),
       subject: entry.releaseSubject,
-      payload: entry.locationLink && locationUrl
-        ? `${entry.message}\n\n${entry.linkLabel} ${locationUrl}`
-        : entry.message,
+      payload: footer.length ? `${entry.message}\n\n${footer.join('\n')}` : entry.message,
     };
   });
 }

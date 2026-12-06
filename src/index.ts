@@ -69,6 +69,19 @@ function formatDisplayTime(seconds: number, config: ReleaseConfig): string {
   return formatDisplayTimeMs(seconds * 1000, config);
 }
 
+/** Formats a non-negative duration in seconds using minutes below one hour and whole hours thereafter. */
+function formatAge(elapsedSeconds: number): string {
+  const minutes = Math.max(0, Math.floor(elapsedSeconds / 60));
+  if (minutes < 60) return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+}
+
+/** Formats how long ago the owner last checked in, or 'unknown' if no check-in is recorded. */
+function lastHeardFromText(row: Pick<StateRow, 'last_checkin_at'>, now: number): string {
+  return row.last_checkin_at === null ? 'unknown' : `${formatAge(now - row.last_checkin_at)} ago`;
+}
+
 const epoch = () => Math.floor(Date.now() / 1000);
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
 const html = (body: string, status = 200) => new Response(body, {
@@ -169,7 +182,7 @@ async function release(env: Env, row: StateRow, now: number, config: ReleaseConf
   const needsLocation = config.recipients.some(entry => entry.locationLink);
   if (needsLocation && !row.cycle_id) throw new Error('Release cycle is missing');
   const link = needsLocation ? await locationUrl(env, config, row.cycle_id!) : undefined;
-  const deliveries = releaseDeliveries(config, link);
+  const deliveries = releaseDeliveries(config, link, lastHeardFromText(row, now));
   await env.DB.prepare(`UPDATE switch_state SET status = 'released', release_started_at = ?,
     release_payload = ?, release_recipients_json = ?
     WHERE id = 1 AND status = 'armed' AND cycle_id = ? AND last_checkin_at = ?`)
@@ -474,8 +487,7 @@ async function locationPage(env: Env, row: StateRow, config: ReleaseConfig, titl
   if (row.location_lat === null || row.location_lon === null || row.location_fix_at_ms === null) {
     return html(`<!doctype html><html lang="en">${head}<p>No location has been received yet. Refresh this page later.</p>${historySection}</html>`);
   }
-  const age = Math.max(0, Math.floor((Date.now() - row.location_fix_at_ms) / 60000));
-  const ageText = age < 60 ? `${age} minutes` : `${Math.floor(age / 60)} hours`;
+  const ageText = formatAge((Date.now() - row.location_fix_at_ms) / 1000);
   const lat = row.location_lat;
   const lon = row.location_lon;
   const map = `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`;
@@ -601,8 +613,9 @@ async function telegramWebhook(request: Request, env: Env, config: ReleaseConfig
   } else if (command === '/testrelease') {
     // The preview link does not sign or ingest location data.
     validateConfiguration(env, config, false);
+    const current = await state(env);
     const preview = config.locationBaseUrl ? `${config.locationBaseUrl}/whereabouts/preview` : undefined;
-    for (const [index, delivery] of releaseDeliveries(config, preview).entries()) {
+    for (const [index, delivery] of releaseDeliveries(config, preview, lastHeardFromText(current, epoch())).entries()) {
       const rendered = renderEmailMarkdown(`${config.copy.testNotice}\n\n${delivery.payload}\n\n${config.copy.testConfirmation}`);
       await email(env, delivery.sender, formatMailbox(delivery.toName, delivery.recipient),
         config.copy.testSubject,
