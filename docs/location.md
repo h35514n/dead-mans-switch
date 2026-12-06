@@ -1,6 +1,6 @@
 # Overland Location Tracking
 
-The Worker can optionally receive GeoJSON location updates from the [Overland](https://overland.p3k.app/) iOS app and share a signed whereabouts page with designated recipients on release.
+The Worker can optionally receive GeoJSON location updates from the [Overland][1] iOS app and share a signed whereabouts page with designated recipients on release.
 
 ## Configure the Overland app
 
@@ -46,4 +46,7 @@ In iPhone **Settings → Overland**, check these system settings as well:
 - **Release whereabouts link:** Each release cycle generates a new HMAC-signed URL (`/whereabouts/<cycle_id>/<signature>`) for recipients configured with `location_link: true`. It displays the latest fix (timestamp, coordinates, accuracy, received time) and the stored history table (collapsing consecutive identical coordinates into a time-range row).
 - **Expiration & revocation:** The release link stays active for **7 days** after release, and stops working immediately if you rearm (`/arm`) or send `/revokelocation`.
 - **Preview link (`/whereabouts/preview`):** Used by `/testrelease` emails and direct testing. It shows no coordinates until you submit your recovery token, after which it redirects to a 15-minute signed preview showing the live latest fix and history (even while armed or unarmed).
-- **Privacy on page load:** Both pages refresh every 60 seconds, set `Cache-Control: no-store`, and load no third-party map assets. Clicking **Open in OpenStreetMap** shares those coordinates with OpenStreetMap.
+- **Privacy on page load:** Both pages refresh every 60 seconds, set `Cache-Control: no-store`, and load no third-party map assets. Clicking **Open in OpenStreetMap** shares those coordinates with [OpenStreetMap][2].
+
+[1]: https://overland.p3k.app/
+[2]: https://www.openstreetmap.org/

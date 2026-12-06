@@ -1,6 +1,6 @@
 # Configuration
 
-The Worker keeps operator settings in `config/release.yaml` and Cloudflare bindings/cron settings in `wrangler.jsonc`. Both files are ignored by Git; the tracked `config/release.example.yaml` and `wrangler.example.jsonc` files contain placeholder values.
+The Worker keeps operator settings in `config/release.yaml` and Cloudflare bindings/cron settings in `wrangler.jsonc` (see [Wrangler configuration][1] and [Cloudflare Cron Triggers][2]). Both files are ignored by Git; the tracked `config/release.example.yaml` and `wrangler.example.jsonc` files contain placeholder values.
 
 For an existing setup, edit `config/release.yaml` and `wrangler.jsonc` in place rather than overwriting them.
 
@@ -8,7 +8,7 @@ For an existing setup, edit `config/release.yaml` and `wrangler.jsonc` in place 
 
 All settings in `config/release.yaml` are non-secret operator configuration (the build step bundles them into an ignored generated module):
 
-- **`from_email`:** Bare email address on a verified Resend sending domain.
+- **`from_email`:** Bare email address on a verified [Resend][3] sending domain.
 - **`owner`:** Numeric `telegram_id`, `to_name`, `to_email`, and `reminder_from_name` for owner reminders.
 - **`arming_enabled`:** Keep `false` until all [pre-arming checks](setup.md#7-verify-before-arming) pass.
 - **`display_time_zone` and `display_time_zone_label`:** IANA time zone and display label used in `/status` and whereabouts timestamps.
@@ -30,12 +30,12 @@ The Worker sends `to_name <to_email>` to Resend for test, release, and owner rem
 ## When configuration changes take effect
 
 - **Schedule changes:** Take effect at the next `/arm` or check-in. The current armed cycle keeps the `policy_json` snapshot recorded when it started (legacy armed cycles without a snapshot use the 48/60/72-hour thresholds).
-- **Recipient and release-content changes:** Take effect when a release starts. Once released, D1 stores each job's sender, `To` name and address, subject, and body in `outbox` for retries. Existing jobs keep their stored fields (including legacy fields).
+- **Recipient and release-content changes:** Take effect when a release starts. Once released, [Cloudflare D1][4] stores each job's sender, `To` name and address, subject, and body in `outbox` for retries. Existing jobs keep their stored fields (including legacy fields).
 - **Redeploy & verify:** After any YAML edit, run `npm run deploy` and send `/testrelease` to verify formatting and links.
 
 ## Local checks
 
-Use Node.js 22.18 or newer:
+Use [Node.js][5] 22.18 or newer:
 
 ```sh
 npm ci
@@ -44,3 +44,9 @@ npm test
 ```
 
 `npm run check` validates against `config/release.example.yaml` and runs `tsc --noEmit`. Tests run against an in-memory SQLite database with mocked network responses and send no real emails or Telegram messages. Run `npm run build` to validate your private configuration and bundle without deploying.
+
+[1]: https://developers.cloudflare.com/workers/wrangler/configuration/
+[2]: https://developers.cloudflare.com/workers/configuration/cron-triggers/
+[3]: https://resend.com/domains
+[4]: https://developers.cloudflare.com/d1/
+[5]: https://nodejs.org/
