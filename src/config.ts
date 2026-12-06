@@ -152,15 +152,17 @@ export function parseReleaseConfig(value: unknown): ReleaseConfig {
   catch { throw new Error('display_time_zone must be a valid IANA time zone'); }
   const displayTimeZoneLabel = headerName(root.display_time_zone_label, 'display_time_zone_label');
   const scheduleValue = object(root.schedule, 'schedule');
-  exactKeys(scheduleValue, ['prompt_after_hours', 'reminder_after_hours', 'release_after_hours'], 'schedule');
+  exactKeys(scheduleValue, ['check_in_every_hours', 'reminder_delay_hours', 'release_delay_after_reminder_hours'], 'schedule');
+  const checkInEveryHours = hours(scheduleValue.check_in_every_hours, 'schedule.check_in_every_hours');
+  const reminderDelayHours = hours(scheduleValue.reminder_delay_hours, 'schedule.reminder_delay_hours');
+  const releaseDelayAfterReminderHours = hours(scheduleValue.release_delay_after_reminder_hours, 'schedule.release_delay_after_reminder_hours');
   const schedule = {
-    promptAfterHours: hours(scheduleValue.prompt_after_hours, 'schedule.prompt_after_hours'),
-    reminderAfterHours: hours(scheduleValue.reminder_after_hours, 'schedule.reminder_after_hours'),
-    releaseAfterHours: hours(scheduleValue.release_after_hours, 'schedule.release_after_hours'),
+    promptAfterHours: checkInEveryHours,
+    reminderAfterHours: checkInEveryHours + reminderDelayHours,
+    releaseAfterHours: checkInEveryHours + reminderDelayHours + releaseDelayAfterReminderHours,
   };
-  if (schedule.promptAfterHours >= schedule.reminderAfterHours ||
-    schedule.reminderAfterHours >= schedule.releaseAfterHours) {
-    throw new Error('Schedule must order prompt, reminder, then release');
+  if (!Number.isSafeInteger(schedule.releaseAfterHours)) {
+    throw new Error('Schedule total hours exceed safe integer limits');
   }
   const copyValue = object(root.copy, 'copy');
   exactKeys(copyValue, ['checkin_button', 'telegram_prompt', 'telegram_reminder',

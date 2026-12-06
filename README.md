@@ -6,7 +6,7 @@ A serverless dead man’s switch built on Cloudflare Workers and D1. It checks i
 
 The switch starts **unarmed** and runs on a 15-minute Cloudflare Cron Trigger (`*/15 * * * *`), so actions can occur up to 15 minutes after a threshold. Your computer does not need to stay awake.
 
-1. **Armed cycle:** Arming (`/arm`) records the current time and snapshots the schedule thresholds (`prompt_after_hours`, `reminder_after_hours`, `release_after_hours`, defaulting to `48`, `60`, and `72` hours).
+1. **Armed cycle:** Arming (`/arm`) records the current time and snapshots the schedule thresholds (`check_in_every_hours`, `reminder_delay_hours`, and `release_delay_after_reminder_hours`, defaulting to `48`, `12`, and `12` hours—prompting at `48` hours, reminding at `60`, and releasing at `72`).
 2. **Prompts & reminders:**
    - At `48` hours without a check-in, the bot sends a Telegram prompt with an inline **Check in** button.
    - At `60` hours, it sends both a Telegram reminder and an email reminder to the owner.
@@ -32,18 +32,18 @@ The switch starts **unarmed** and runs on a 15-minute Cloudflare Cron Trigger (`
 
 ### CLI & npm scripts
 
-| Command                     | Purpose                                                    |
-|-----------------------------|------------------------------------------------------------|
-| `npm ci`                    | Install dependencies (requires Node.js 22.18+)             |
-| `npm run check`             | Validate example config and run TypeScript type checking   |
-| `npm test`                  | Run the full test suite against in-memory SQLite           |
-| `npm run migrate -- --plan` | Show pending D1 schema migrations without applying changes |
-| `npm run migrate`           | Apply missing D1 columns/tables to the remote database        |
+| Command                     | Purpose                                                        |
+|-----------------------------|----------------------------------------------------------------|
+| `npm ci`                    | Install dependencies (requires Node.js 22.18+)                 |
+| `npm run check`             | Validate example config and run TypeScript type checking       |
+| `npm test`                  | Run the full test suite against in-memory SQLite               |
+| `npm run migrate -- --plan` | Show pending D1 schema migrations without applying changes     |
+| `npm run migrate`           | Apply missing D1 columns/tables to the remote database         |
 | `npm run setup`             | Create untracked config and `.secrets.env` files from examples |
-| `npm run tokens`            | Generate tokens (populates blank keys in `.secrets.env`)      |
+| `npm run tokens`            | Generate tokens (populates blank keys in `.secrets.env`)       |
 | `npm run set-secrets`       | Validate and upload Worker secrets (via `.secrets.env` or TTY) |
-| `npm run build`             | Validate private config and bundle without deploying       |
-| `npm run deploy`            | Build config, run D1 migrations, and deploy the Worker     |
+| `npm run build`             | Validate private config and bundle without deploying           |
+| `npm run deploy`            | Build config, run D1 migrations, and deploy the Worker         |
 
 ### Worker endpoints
 

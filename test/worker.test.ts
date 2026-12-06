@@ -310,7 +310,9 @@ test('YAML release configuration accepts multiline bodies and rejects bad fields
     recipient_emails: [{ ...entry, location_link: true }] }), /cannot set both/);
   assert.equal(parseReleaseConfig({ ...base, location_base_url: 'https://switch.example.com',
     recipient_emails: [locationEntry] }).recipients[0].locationLink, true);
-  assert.throws(() => parseReleaseConfig({ ...base, schedule: { ...base.schedule, reminder_after_hours: 40 } }), /Schedule must order/);
+  assert.deepEqual(example.schedule, { promptAfterHours: 48, reminderAfterHours: 60, releaseAfterHours: 72 });
+  assert.throws(() => parseReleaseConfig({ ...base, schedule: { ...base.schedule, reminder_delay_hours: 0 } }), /positive whole number/);
+  assert.throws(() => parseReleaseConfig({ ...base, schedule: { prompt_after_hours: 48, reminder_after_hours: 60, release_after_hours: 72 } }), /unknown field/);
   assert.throws(() => parseReleaseConfig({ ...base, copy: { ...base.copy, test_notice: 'Normal release' } }), /identify a test/);
   assert.throws(() => parseYaml('recipient_emails: []\nrecipient_emails: []\n', { uniqueKeys: true }), /unique/);
 });

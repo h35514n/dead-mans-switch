@@ -12,7 +12,7 @@ All settings in `config/release.yaml` are non-secret operator configuration (the
 - **`owner`:** Numeric `telegram_id`, `to_name`, `to_email`, and `reminder_from_name` for owner reminders.
 - **`arming_enabled`:** Keep `false` until all [pre-arming checks](setup.md#7-verify-before-arming) pass.
 - **`display_time_zone` and `display_time_zone_label`:** IANA time zone and display label used in `/status` and whereabouts timestamps.
-- **`schedule`:** Ordered `prompt_after_hours`, `reminder_after_hours`, and `release_after_hours` thresholds in whole hours (default example: `48`, `60`, `72`).
+- **`schedule`:** Whole-hour intervals (`check_in_every_hours`, `reminder_delay_hours`, and `release_delay_after_reminder_hours`; example: `48`, `12`, `12`, totaling `48`, `60`, and `72` hours).
 - **`copy`:** Telegram and email text, subjects, button label, and test-email copy. Use `{{hours_until_release}}` in deadline messages.
 - **`location_base_url`:** Deployed Worker HTTPS origin (for example `https://...workers.dev`). Required when any recipient sets `location_link: true`.
 - **`recipient_emails`:** List of recipient entries, each requiring:

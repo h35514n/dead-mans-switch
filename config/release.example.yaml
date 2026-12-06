@@ -20,15 +20,16 @@ owner:
   # Display name in the From header of owner reminders.
   reminder_from_name: "Switch"
 
-# These numbers are hours since your last check-in.
+# Check-in cadence and escalation delays in whole hours.
+# Scheduled checks run every 15 minutes, so each step fires at the first check after its delay.
 # Changes apply when you next arm the switch or check in.
 schedule:
-  # Ask you to check in on Telegram after this many hours.
-  prompt_after_hours: 48
-  # Remind you on Telegram and by email after this many hours.
-  reminder_after_hours: 60
-  # Send the release emails after this many hours without a check-in.
-  release_after_hours: 72
+  # Hours after arming or checking in before Telegram asks you to check in.
+  check_in_every_hours: 48
+  # Additional hours after the prompt before sending a Telegram and email reminder.
+  reminder_delay_hours: 12
+  # Additional hours after the reminder before sending the release emails.
+  release_delay_after_reminder_hours: 12
 
 # Outbound text and email subjects. Deadline templates can use
 # {{hours_until_release}} where noted.
