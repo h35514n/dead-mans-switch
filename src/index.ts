@@ -38,6 +38,7 @@ const day = 24 * hour;
 const legacyReleaseSubject = 'Important instructions';
 const locationLifetime = 7 * day;
 const locationLeadMs = 3 * hour * 1000;
+const stationaryThrottleMs = 5 * 60 * 1000;
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, '0')).join('');
 async function locationSignature(secret: string, cycle: string): Promise<string> {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
@@ -332,6 +333,60 @@ async function sha256Hex(value: string): Promise<string> {
 }
 
 interface LocationFix { lat: number; lon: number; accuracy: number | null; fixAt: number }
+interface StoredLocationAnchor { fix_at_ms: number; lat: number; lon: number }
+interface LocationRun {
+  firstFixAtMs: number;
+  lastFixAtMs: number;
+  lat: number;
+  lon: number;
+  accuracy: number | null;
+  count: number;
+}
+
+/** Filters redundant consecutive identical-coordinate fixes within the stationary throttle window. */
+function selectHistoryFixes(fixes: LocationFix[], latestStored: StoredLocationAnchor | null): LocationFix[] {
+  const sorted = [...fixes].sort((a, b) => a.fixAt - b.fixAt);
+  const selected: LocationFix[] = [];
+  let lastInBatch: LocationFix | null = null;
+  for (const fix of sorted) {
+    if (lastInBatch && fix.fixAt === lastInBatch.fixAt) continue;
+    const anchor = latestStored && fix.fixAt >= latestStored.fix_at_ms &&
+      (!lastInBatch || lastInBatch.fixAt < latestStored.fix_at_ms)
+      ? { fixAt: latestStored.fix_at_ms, lat: latestStored.lat, lon: latestStored.lon }
+      : lastInBatch;
+    if (anchor && fix.lat === anchor.lat && fix.lon === anchor.lon &&
+      fix.fixAt - anchor.fixAt < stationaryThrottleMs) {
+      continue;
+    }
+    selected.push(fix);
+    lastInBatch = fix;
+  }
+  return selected;
+}
+
+/** Groups consecutive stored fixes with identical coordinates into single display runs. */
+function collapseLocationRuns(history: LocationRow[]): LocationRun[] {
+  const runs: LocationRun[] = [];
+  for (const fix of history) {
+    const previous = runs.at(-1);
+    if (previous && previous.lat === fix.lat && previous.lon === fix.lon) {
+      previous.lastFixAtMs = fix.fix_at_ms;
+      previous.accuracy = fix.accuracy ?? previous.accuracy;
+      previous.count += 1;
+      continue;
+    }
+    runs.push({
+      firstFixAtMs: fix.fix_at_ms,
+      lastFixAtMs: fix.fix_at_ms,
+      lat: fix.lat,
+      lon: fix.lon,
+      accuracy: fix.accuracy,
+      count: 1,
+    });
+  }
+  return runs;
+}
+
 function parseLocation(value: unknown, now: number): LocationFix | null {
   if (!value || typeof value !== 'object') return null;
   const feature = value as { type?: unknown; geometry?: { type?: unknown; coordinates?: unknown };
@@ -376,7 +431,12 @@ async function ingestLocation(request: Request, env: Env): Promise<Response> {
   const latest = fixes.reduce<LocationFix | null>((best, fix) => !best || fix.fixAt > best.fixAt ? fix : best, null);
   const row = await state(env);
   const cutoff = (row.last_checkin_at === null ? now : row.last_checkin_at * 1000) - locationLeadMs;
-  const statements = fixes.filter(fix => fix.fixAt >= cutoff).map(fix => env.DB.prepare(`INSERT OR IGNORE INTO location_fixes
+  const inWindow = fixes.filter(fix => fix.fixAt >= cutoff);
+  const latestStored = inWindow.length
+    ? await env.DB.prepare('SELECT fix_at_ms, lat, lon FROM location_fixes WHERE fix_at_ms >= ? ORDER BY fix_at_ms DESC LIMIT 1')
+      .bind(cutoff).first<StoredLocationAnchor>()
+    : null;
+  const statements = selectHistoryFixes(inWindow, latestStored).map(fix => env.DB.prepare(`INSERT OR IGNORE INTO location_fixes
     (fix_at_ms, lat, lon, accuracy, received_at_ms) VALUES (?, ?, ?, ?, ?)`)
     .bind(fix.fixAt, fix.lat, fix.lon, fix.accuracy, now));
   if (latest) {
@@ -395,11 +455,18 @@ async function locationPage(env: Env, row: StateRow, config: ReleaseConfig, titl
   const cutoff = (row.last_checkin_at === null ? Date.now() : row.last_checkin_at * 1000) - locationLeadMs;
   const history = (await env.DB.prepare(`SELECT fix_at_ms, lat, lon, accuracy, received_at_ms
     FROM location_fixes WHERE fix_at_ms >= ? ORDER BY fix_at_ms ASC`).bind(cutoff).all<LocationRow>()).results;
-  const historyRows = history.map(fix => {
-    const map = `https://www.openstreetmap.org/?mlat=${fix.lat}&mlon=${fix.lon}#map=15/${fix.lat}/${fix.lon}`;
-    return `<tr><td>${formatDisplayTimeMs(fix.fix_at_ms, config)}</td><td><a href="${map}" rel="noreferrer noopener">${fix.lat}, ${fix.lon}</a></td><td>${fix.accuracy === null ? 'unknown' : `${fix.accuracy} m`}</td></tr>`;
+  const runs = collapseLocationRuns(history);
+  const historyRows = runs.map(run => {
+    const map = `https://www.openstreetmap.org/?mlat=${run.lat}&mlon=${run.lon}#map=15/${run.lat}/${run.lon}`;
+    const firstTime = formatDisplayTimeMs(run.firstFixAtMs, config);
+    const lastTime = formatDisplayTimeMs(run.lastFixAtMs, config);
+    const timeText = run.count === 1
+      ? firstTime
+      : `${firstTime === lastTime ? firstTime : `${firstTime} – ${lastTime}`} (${run.count} fixes)`;
+    return `<tr><td>${timeText}</td><td><a href="${map}" rel="noreferrer noopener">${run.lat}, ${run.lon}</a></td><td>${run.accuracy === null ? 'unknown' : `${run.accuracy} m`}</td></tr>`;
   }).join('');
-  const historySection = `<h2>Location history</h2><p>${history.length} stored fixes since ${formatDisplayTimeMs(cutoff, config)}.</p>${history.length
+  const groupedNote = runs.length === history.length ? '' : ` (${runs.length} grouped)`;
+  const historySection = `<h2>Location history</h2><p>${history.length} stored fixes${groupedNote} since ${formatDisplayTimeMs(cutoff, config)}.</p>${runs.length
     ? `<div style="overflow-x:auto"><table><thead><tr><th>Fix time</th><th>Coordinates</th><th>Accuracy</th></tr></thead><tbody>${historyRows}</tbody></table></div>`
     : '<p>No fixes are stored in this window. Earlier uploads cannot be recovered.</p>'}`;
   if (row.location_lat === null || row.location_lon === null || row.location_fix_at_ms === null) {

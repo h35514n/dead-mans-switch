@@ -454,6 +454,51 @@ test('location history keeps offline batches from three hours before the last ch
   } finally { f.restore(); }
 });
 
+test('stationary identical fixes are throttled on ingest and collapsed on display', async () => {
+  const f = fixture();
+  try {
+    const token = 'preview-recovery-token';
+    f.env.RECOVERY_TOKEN_SHA256 = createHash('sha256').update(token).digest('hex');
+    const base = Date.now() - 20 * 60 * 1000;
+    const t0 = base;
+    const t1 = base + 30 * 1000;
+    const t2 = base + 60 * 1000;
+    const t3 = base + 6 * 60 * 1000;
+    const t4 = base + 7 * 60 * 1000;
+    const t5 = base + 8 * 60 * 1000;
+    assert.equal((await uploadLocation(f, [overlandPoint(-73.8, 40.7, t0, 5), overlandPoint(-73.8, 40.7, t1, 5)],
+      overlandPoint(-73.8, 40.7, t2, 5))).status, 200);
+    assert.equal(f.db.prepare('SELECT location_fix_at_ms FROM switch_state').get()?.location_fix_at_ms, t2);
+    assert.deepEqual(f.db.prepare('SELECT fix_at_ms FROM location_fixes ORDER BY fix_at_ms')
+      .all().map(row => row.fix_at_ms), [t0]);
+
+    assert.equal((await uploadLocation(f, [overlandPoint(-73.8, 40.7, t2 + 15000, 5)])).status, 200);
+    assert.equal(f.db.prepare('SELECT location_fix_at_ms FROM switch_state').get()?.location_fix_at_ms, t2 + 15000);
+    assert.deepEqual(f.db.prepare('SELECT fix_at_ms FROM location_fixes ORDER BY fix_at_ms')
+      .all().map(row => row.fix_at_ms), [t0]);
+
+    assert.equal((await uploadLocation(f, [
+      overlandPoint(-73.8, 40.7, t3, 10),
+      overlandPoint(-73.9, 40.8, t4, 15),
+      overlandPoint(-73.8, 40.7, t5, 8),
+    ])).status, 200);
+    assert.deepEqual(f.db.prepare('SELECT fix_at_ms FROM location_fixes ORDER BY fix_at_ms')
+      .all().map(row => row.fix_at_ms), [t0, t3, t4, t5]);
+
+    const auth = await f.worker.fetch(new Request('https://switch.example.com/whereabouts/preview', {
+      method: 'POST', body: new URLSearchParams({ token }),
+    }), f.env);
+    const previewUrl = new URL(String(auth.headers.get('Location')), 'https://switch.example.com/whereabouts/preview').toString();
+    const html = await (await f.worker.fetch(new Request(previewUrl), f.env)).text();
+    assert.match(html, /4 stored fixes \(3 grouped\)/);
+    assert.match(html, /\(2 fixes\)<\/td><td><a[^>]+>40\.7, -73\.8<\/a><\/td><td>10 m<\/td>/);
+    const aFirst = html.indexOf('40.7, -73.8</a>');
+    const bMid = html.indexOf('40.8, -73.9</a>');
+    const aReturn = html.lastIndexOf('40.7, -73.8</a>');
+    assert.ok(aFirst < bMid && bMid < aReturn);
+  } finally { f.restore(); }
+});
+
 test('release location link updates, expires, and can be revoked or replaced by a new cycle', async () => {
   const f = fixture();
   try {
