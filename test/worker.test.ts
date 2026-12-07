@@ -830,3 +830,55 @@ test('renderEmailMarkdown parses formatting, preserves line breaks, escapes raw 
     'Ignored <script>alert(1)</script> and unsafe.',
   ].join('\n'));
 });
+
+test('tick prunes expired logs and location history while preserving switch_state and outbox', async () => {
+  const f = fixture();
+  try {
+    const now = 40 * 86400;
+    const cutoff = now - 30 * 86400;
+    await arm(f.env, cutoff - 86400, f.config);
+    await tick(f.env, cutoff - 86400 + RELEASE_AFTER, f.config);
+
+    f.db.prepare("INSERT INTO telegram_updates (update_id, received_at, status, lease_until) VALUES (1, ?, 'completed', ?)").run(cutoff - 1, cutoff);
+    f.db.prepare("INSERT INTO telegram_updates (update_id, received_at, status, lease_until) VALUES (2, ?, 'completed', ?)").run(cutoff, cutoff + 60);
+    f.db.prepare("INSERT INTO email_events (event_id, email_id, kind, recipient, received_at) VALUES ('old', 'e1', 'email.delivered', 'one@example.com', ?)").run(cutoff - 1);
+    f.db.prepare("INSERT INTO email_events (event_id, email_id, kind, recipient, received_at) VALUES ('new', 'e2', 'email.delivered', 'one@example.com', ?)").run(cutoff);
+    f.db.prepare('INSERT INTO location_fixes (fix_at_ms, lat, lon, accuracy, received_at_ms) VALUES (?, 40, -70, 10, ?)').run(cutoff * 1000 - 1, cutoff * 1000);
+    f.db.prepare('INSERT INTO location_fixes (fix_at_ms, lat, lon, accuracy, received_at_ms) VALUES (?, 41, -71, 10, ?)').run(cutoff * 1000, cutoff * 1000);
+
+    await tick(f.env, now, f.config);
+
+    assert.deepEqual(f.db.prepare('SELECT update_id FROM telegram_updates ORDER BY update_id').all().map(r => r.update_id), [2]);
+    assert.deepEqual(f.db.prepare('SELECT event_id FROM email_events ORDER BY event_id').all().map(r => r.event_id), ['new']);
+    assert.deepEqual(f.db.prepare('SELECT fix_at_ms FROM location_fixes ORDER BY fix_at_ms').all().map(r => r.fix_at_ms), [cutoff * 1000]);
+    assert.equal(f.db.prepare('SELECT status FROM switch_state WHERE id = 1').get()?.status, 'released');
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n, 2);
+    assert.equal(f.sent.filter(x => x.url.includes('resend.com')).length, 2);
+  } finally { f.restore(); }
+});
+
+test('location retention extends beyond 30 days for long release schedules and caps stale ingest', async () => {
+  const f = fixture();
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    f.config.schedule = { promptAfterHours: 600, reminderAfterHours: 700, releaseAfterHours: 720 };
+    await arm(f.env, nowSec - 35 * 86400, f.config);
+    const keepFixMs = (nowSec - 35 * 86400) * 1000;
+    const dropFixMs = (nowSec - 38 * 86400) * 1000;
+    f.db.prepare('INSERT INTO location_fixes (fix_at_ms, lat, lon, accuracy, received_at_ms) VALUES (?, 40, -70, 10, ?)').run(dropFixMs, nowSec * 1000);
+    f.db.prepare('INSERT INTO location_fixes (fix_at_ms, lat, lon, accuracy, received_at_ms) VALUES (?, 41, -71, 10, ?)').run(keepFixMs, nowSec * 1000);
+
+    await tick(f.env, nowSec, f.config);
+    assert.deepEqual(f.db.prepare('SELECT fix_at_ms FROM location_fixes ORDER BY fix_at_ms').all().map(r => r.fix_at_ms), [keepFixMs]);
+
+    // Default schedule (72h) caps retention to 30 days even if last_checkin_at is older.
+    f.db.prepare('UPDATE switch_state SET policy_json = ?, last_checkin_at = ?').run(JSON.stringify(LEGACY_TIMING), nowSec - 45 * 86400);
+    const staleFixMs = (nowSec - 35 * 86400) * 1000;
+    const recentFixMs = (nowSec - 5 * 86400) * 1000;
+    assert.equal((await uploadLocation(f, [
+      overlandPoint(-70, 40, staleFixMs),
+      overlandPoint(-71, 41, recentFixMs),
+    ])).status, 200);
+    assert.deepEqual(f.db.prepare('SELECT fix_at_ms FROM location_fixes ORDER BY fix_at_ms').all().map(r => r.fix_at_ms), [recentFixMs]);
+  } finally { f.restore(); }
+});

@@ -36,6 +36,7 @@ interface LocationRow {
 }
 const hour = 3600;
 const day = 24 * hour;
+const historyRetention = 30 * day;
 const legacyReleaseSubject = 'Important instructions';
 const locationLifetime = 7 * day;
 const locationLeadMs = 3 * hour * 1000;
@@ -291,9 +292,32 @@ async function repairJob(env: Env, jobId: number, replacement: string | undefine
   return `Job ${jobId} queued for ${recipient}. The next scheduled check will send it.`;
 }
 
+/** Returns the maximum location history retention in ms, spanning at least the active cycle and 7-day share link. */
+function locationRetentionMs(timing: Timing): number {
+  return Math.max(historyRetention * 1000, (timing.releaseAfterHours * hour + locationLifetime) * 1000 + locationLeadMs);
+}
+
+/** Computes the lower bound (ms) for kept location fixes: 3 hours before check-in, capped by max retention. */
+function locationCutoffMs(row: StateRow, nowMs: number): number {
+  const checkinCutoff = (row.last_checkin_at === null ? nowMs : row.last_checkin_at * 1000) - locationLeadMs;
+  return Math.max(checkinCutoff, nowMs - locationRetentionMs(timingFor(row)));
+}
+
+/** Prunes expired log and location history rows without touching switch_state or outbox. */
+async function pruneExpiredRecords(env: Env, now: number, timing: Timing): Promise<void> {
+  const cutoff = now - historyRetention;
+  const locationCutoff = now * 1000 - locationRetentionMs(timing);
+  await Promise.all([
+    env.DB.prepare('DELETE FROM telegram_updates WHERE received_at < ?').bind(cutoff).run(),
+    env.DB.prepare('DELETE FROM email_events WHERE received_at < ?').bind(cutoff).run(),
+    env.DB.prepare('DELETE FROM location_fixes WHERE fix_at_ms < ?').bind(locationCutoff).run(),
+  ]);
+}
+
 async function tick(env: Env, now: number, config: ReleaseConfig): Promise<void> {
   let row = await state(env);
   const timing = timingFor(row);
+  await pruneExpiredRecords(env, now, timing);
   const actions = dueActions(row, now, timing);
   if (actions.release) {
     await release(env, row, now, config);
@@ -445,7 +469,7 @@ async function ingestLocation(request: Request, env: Env): Promise<Response> {
   if (candidates.length && fixes.length === 0) return json({ error: 'No valid location' }, 400);
   const latest = fixes.reduce<LocationFix | null>((best, fix) => !best || fix.fixAt > best.fixAt ? fix : best, null);
   const row = await state(env);
-  const cutoff = (row.last_checkin_at === null ? now : row.last_checkin_at * 1000) - locationLeadMs;
+  const cutoff = locationCutoffMs(row, now);
   const inWindow = fixes.filter(fix => fix.fixAt >= cutoff);
   const latestStored = inWindow.length
     ? await env.DB.prepare('SELECT fix_at_ms, lat, lon FROM location_fixes WHERE fix_at_ms >= ? ORDER BY fix_at_ms DESC LIMIT 1')
@@ -467,7 +491,7 @@ async function ingestLocation(request: Request, env: Env): Promise<Response> {
 
 async function locationPage(env: Env, row: StateRow, config: ReleaseConfig, title = 'Last known whereabouts'): Promise<Response> {
   const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><style>body{font:1.1rem system-ui;max-width:48rem;margin:3rem auto;padding:1rem}p{margin:0;line-height:1.5}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccc}</style><title>${title}</title><h1>${title}</h1>`;
-  const cutoff = (row.last_checkin_at === null ? Date.now() : row.last_checkin_at * 1000) - locationLeadMs;
+  const cutoff = locationCutoffMs(row, Date.now());
   const history = (await env.DB.prepare(`SELECT fix_at_ms, lat, lon, accuracy, received_at_ms
     FROM location_fixes WHERE fix_at_ms >= ? ORDER BY fix_at_ms ASC`).bind(cutoff).all<LocationRow>()).results;
   const runs = collapseLocationRuns(history);
